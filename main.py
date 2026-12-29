@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import random
@@ -48,6 +49,21 @@ GENEO_USER = os.environ.get("GENEO_USER", "").strip()
 GENEO_PASS = os.environ.get("GENEO_PASS", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
+# --- AI router: Gemini key pool + OpenAI-compatible fallback providers ---
+# GEMINI_KEYS = comma-separated pool (multiple Google accounts = multiple free tiers);
+# falls back to the single GEMINI_API_KEY when unset.
+GEMINI_KEYS = [k.strip() for k in os.environ.get("GEMINI_KEYS", "").split(",") if k.strip()]
+if not GEMINI_KEYS and GEMINI_API_KEY:
+    GEMINI_KEYS = [GEMINI_API_KEY]
+GEMINI_KEY_INDEX = 0
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001:free").strip()
+GITHUB_MODELS_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_MODELS_MODEL = os.environ.get("GITHUB_MODEL", "microsoft/phi-4-multimodal-instruct").strip()
+
 MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-3.5-flash-lite").strip()
 MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip()
 MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "").strip()
@@ -97,13 +113,28 @@ def validate_secrets() -> None:
 client = None
 
 
+def current_gemini_key() -> str:
+    if GEMINI_KEYS:
+        return GEMINI_KEYS[GEMINI_KEY_INDEX % len(GEMINI_KEYS)]
+    return GEMINI_API_KEY
+
+
+def rotate_gemini_key() -> None:
+    """Round-robin to the next key in the pool (used on 429/RESOURCE_EXHAUSTED)."""
+    global GEMINI_KEY_INDEX, client
+    if len(GEMINI_KEYS) > 1:
+        GEMINI_KEY_INDEX = (GEMINI_KEY_INDEX + 1) % len(GEMINI_KEYS)
+        client = None
+
+
 def get_client(api_version: str = ""):
     global client, API_VERSION_USED
+    api_key = current_gemini_key()
     if api_version:
         API_VERSION_USED = api_version
-        return genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": api_version})
+        return genai.Client(api_key=api_key, http_options={"api_version": api_version})
     if client is None:
-        client = genai.Client(api_key=GEMINI_API_KEY)
+        client = genai.Client(api_key=api_key)
     return client
 
 
@@ -821,6 +852,55 @@ def _canonical_answer_key(parsed: dict, ui_type: str = "") -> tuple:
     return tuple(re.sub(r"\s+", " ", str(a).strip().lower()) for a in raw_answers if str(a).strip())
 
 
+def _openai_vision_call(base_url: str, api_key: str, model: str, prompt: str, png_bytes: bytes, temperature: float = 0.0) -> dict | None:
+    """OpenAI-compatible chat-completions vision call (Groq / OpenRouter / GitHub Models)."""
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    payload = {
+        "model": model,
+        "temperature": temperature,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            ],
+        }],
+    }
+    req = urllib.request.Request(
+        base_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    text = data["choices"][0]["message"]["content"]
+    if isinstance(text, list):  # some providers return content parts
+        text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+    parsed, _ = parse_json_object(text)
+    return parsed
+
+
+def _provider_vision_fallback(prompt: str, png_bytes: bytes, temperature: float = 0.0) -> tuple[dict | None, str]:
+    """Last-resort chain when every Gemini model/key is exhausted: Groq -> OpenRouter -> GitHub Models."""
+    chain = []
+    if GROQ_API_KEY:
+        chain.append(("groq", "https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL))
+    if OPENROUTER_API_KEY:
+        chain.append(("openrouter", "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_API_KEY, OPENROUTER_MODEL))
+    if GITHUB_MODELS_TOKEN:
+        chain.append(("github-models", "https://models.inference.ai.github.com/openai/v1/chat/completions", GITHUB_MODELS_TOKEN, GITHUB_MODELS_MODEL))
+    for name, url, key, model in chain:
+        try:
+            parsed = _openai_vision_call(url, key, model, prompt, png_bytes, temperature)
+            if parsed is not None and parsed.get("answers"):
+                print(f"[ROUTER] Fallback provider answered: {name}/{model}", flush=True)
+                return parsed, f"{name}:{model}"
+            print(f"[ROUTER WARN] {name}: no answers in response", flush=True)
+        except Exception as e:
+            print(f"[ROUTER WARN] {name} failed: {str(e)[:160]}", flush=True)
+    return None, "fallback"
+
+
 def _call_vision_once(
     screenshot_bytes: bytes,
     prompt: str,
@@ -879,13 +959,16 @@ def _call_vision_once(
                             break
                         saw_non_404 = True
                         if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "500", "INTERNAL", "overloaded")):
+                            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                                rotate_gemini_key()
+                                api_client = get_client()
                             time.sleep(1.5 * (attempt + 1))
                             continue
                         break
         if saw_non_404:
             break
 
-    return None, "fallback"
+    return _provider_vision_fallback(prompt, screenshot_bytes, temperature=temperature)
 
 
 def solve_current_screen(
@@ -1678,6 +1761,13 @@ def run_cycle(page, supervised: bool = False, verify: bool = False) -> dict:
 
 def main() -> None:
     validate_secrets()
+    print(
+        f"[ROUTER] Gemini key pool: {len(GEMINI_KEYS)} | fallbacks: "
+        f"groq={'on' if GROQ_API_KEY else 'off'} "
+        f"openrouter={'on' if OPENROUTER_API_KEY else 'off'} "
+        f"github-models={'on' if GITHUB_MODELS_TOKEN else 'off'}",
+        flush=True,
+    )
     run_once = "--once" in sys.argv
     force = "--force" in sys.argv or os.environ.get("TEMP_RUN_NOW", "").strip() == "1"
     verify = "--verify" in sys.argv
