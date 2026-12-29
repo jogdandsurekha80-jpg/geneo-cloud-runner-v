@@ -1,0 +1,6 @@
+.env
+geneo_chrome_profile/
+debug_screenshots/
+dom_dumps/
+__pycache__/
+*.pyc

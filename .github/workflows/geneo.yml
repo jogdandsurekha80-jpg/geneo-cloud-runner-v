@@ -1,0 +1,76 @@
+name: Geneo Cloud Runner
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 11:00 - 11:30 AM IST (05:30 - 05:59 UTC): every 15 mins (Mon-Sat)
+    - cron: '30,45 5 * * 1-6'
+    # 11:30 AM - 1:00 PM IST (06:00 - 07:30 UTC): every 5 mins (peak, Mon-Sat)
+    - cron: '*/5 6 * * 1-6'
+    - cron: '0,5,10,15,20,25,30 7 * * 1-6'
+    # 1:00 - 2:00 PM IST (07:40 - 08:20 UTC): every 10 mins (no checks after 2:00 PM, Mon-Sat)
+    - cron: '40,50 7 * * 1-6'
+    - cron: '0,10,20 8 * * 1-6'
+
+concurrency:
+  group: geneo-single-run
+  cancel-in-progress: false
+
+jobs:
+  check-and-solve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet playwright google-genai tzdata
+          PW_VER=$(python -c "import importlib.metadata as m; print(m.version('playwright'))")
+          echo "PW_VER=$PW_VER" >> "$GITHUB_ENV"
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        id: pw-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ env.PW_VER }}-chromium
+
+      - name: Install Chromium & Xvfb
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
+          sudo env "PATH=$PATH" python -m playwright install-deps chromium
+          command -v xvfb-run >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb)
+
+      - name: Run Geneo check
+        env:
+          GENEO_USER: ${{ secrets.GENEO_USER }}
+          GENEO_PASS: ${{ secrets.GENEO_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            EXTRA="--force --verify"
+          fi
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python geneo_runner.py --once $EXTRA
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-artifacts
+          path: |
+            debug_screenshots/
+            dom_dumps/
+          retention-days: 3
+          if-no-files-found: ignore

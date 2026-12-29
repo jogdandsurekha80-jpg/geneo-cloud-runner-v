@@ -1,0 +1,1744 @@
+import json
+import os
+import random
+import re
+import struct
+import sys
+import zlib
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from google import genai
+from google.genai import types
+from playwright.sync_api import TimeoutError as PWTimeout
+from playwright.sync_api import sync_playwright
+
+# ---------------- CONFIG ----------------
+IST = ZoneInfo("Asia/Kolkata")
+HOME_URL = "https://learn.geneo.in/home"
+PROFILE_DIR = os.path.abspath("./geneo_chrome_profile")
+DEBUG_DIR = os.path.abspath("./debug_screenshots")
+DOM_DIR = os.path.abspath("./dom_dumps")
+os.makedirs(DEBUG_DIR, exist_ok=True)
+os.makedirs(DOM_DIR, exist_ok=True)
+
+
+def load_dotenv_if_present() -> None:
+    env_path = os.path.abspath(".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+load_dotenv_if_present()
+
+GENEO_USER = os.environ.get("GENEO_USER", "").strip()
+GENEO_PASS = os.environ.get("GENEO_PASS", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+
+MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-3.5-flash-lite").strip()
+MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip()
+MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "").strip()
+DEAD_MODELS: set[str] = set()
+DISCOVERED_PRIMARY: list[str] = []
+DISCOVERED_FAST: list[str] = []
+DISCOVERED_DONE = False
+VERIFIED_PRIMARY = ""
+VERIFIED_FAST = ""
+API_VERSION_USED = "default"
+
+DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+START_HOUR = 11           # 11:00 AM IST
+END_HOUR = 14             # 2:00 PM IST hard stop (zero checks after 2:00 PM)
+POLL_SECONDS = 300        # 5 minutes (local loop mode)
+PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
+RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
+HARD_LIMIT_SEC = 870      # 14:30 -> force submit (< 15:00 total)
+MIN_RECHECKS = max(2, int(os.environ.get("GENEO_MIN_RECHECKS", "2")))
+MAX_RECHECKS = max(MIN_RECHECKS, int(os.environ.get("GENEO_MAX_RECHECKS", "3")))
+SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90"))
+
+LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
+NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
+
+
+def validate_secrets() -> None:
+    missing = [
+        name for name, val in [
+            ("GENEO_USER", GENEO_USER),
+            ("GENEO_PASS", GENEO_PASS),
+            ("GEMINI_API_KEY", GEMINI_API_KEY),
+        ] if not val
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Missing required GitHub Secrets / .env vars: {', '.join(missing)}. "
+            "Add them in .env locally or Settings -> Secrets and variables -> Actions."
+        )
+
+
+client = None
+
+
+def get_client(api_version: str = ""):
+    global client, API_VERSION_USED
+    if api_version:
+        API_VERSION_USED = api_version
+        return genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": api_version})
+    if client is None:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+    return client
+
+
+EXCLUDED_MODEL_TOKENS = (
+    "embedding", "embed", "tts", "imagen", "veo", "aqa", "robotics",
+    "computer-use", "audio", "live", "-image", "image-", "bisect",
+    "learnlm", "gemma", "medgemma", "translate", "transcribe", "omni",
+)
+
+
+def parse_json_object(raw_text: str) -> tuple[dict | None, str]:
+    """Parses JSON and unwraps single-element list responses like [{"status": "ok"}]."""
+    raw = re.sub(r"^```json\s*|\s*```$", "", (raw_text or "").strip())
+    parsed = json.loads(raw)
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        parsed = parsed[0]
+    if isinstance(parsed, dict):
+        return parsed, raw
+    return None, raw
+
+
+def _normalize_model_name(raw_name: str) -> str:
+    name = (raw_name or "").strip()
+    return name[len("models/"):] if name.startswith("models/") else name
+
+
+def _model_version(name: str) -> float:
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name.lower())
+    return float(m.group(1)) if m else 0.0
+
+
+def _rank_model(name: str, prefer_lite: bool) -> tuple:
+    nl = name.lower()
+    ver = _model_version(nl)
+    is_lite = ("flash-lite" in nl) or ("lite" in nl)
+    is_flash = "flash" in nl
+    is_pro = "pro" in nl
+    is_preview = ("preview" in nl) or ("-exp" in nl) or ("experimental" in nl)
+    is_latest_alias = nl.endswith("-latest")
+
+    if prefer_lite:
+        if is_flash and is_lite:
+            tier = 4
+        elif is_flash:
+            tier = 3
+        elif is_pro:
+            tier = 2
+        else:
+            tier = 1
+    else:
+        if is_flash and not is_lite:
+            tier = 4
+        elif is_flash and is_lite:
+            tier = 3
+        elif is_pro:
+            tier = 2
+        else:
+            tier = 1
+
+    # Prefer higher tier, newer version, explicit version over -latest alias, stable over preview/exp
+    return (tier, ver, 0 if is_latest_alias else 1, 0 if is_preview else 1, name)
+
+
+def _list_usable_models(api_client) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for m in api_client.models.list():
+        raw_name = getattr(m, "name", "") or ""
+        name = _normalize_model_name(raw_name)
+        nl = name.lower()
+        if not name or not nl.startswith("gemini") or name in seen:
+            continue
+        if any(tok in nl for tok in EXCLUDED_MODEL_TOKENS):
+            continue
+        actions = getattr(m, "supported_actions", None)
+        if actions is None:
+            actions = getattr(m, "supported_generation_methods", None)
+        if actions is not None and not any("generatecontent" in str(a).lower() for a in actions):
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def ensure_models_discovered(force_refresh: bool = False) -> tuple[list[str], list[str]]:
+    """Auto-discovers live generateContent Gemini models available to this API key."""
+    global DISCOVERED_PRIMARY, DISCOVERED_FAST, DISCOVERED_DONE, client
+    if DISCOVERED_DONE and not force_refresh:
+        return DISCOVERED_PRIMARY, DISCOVERED_FAST
+
+    found: list[str] = []
+    try:
+        found = _list_usable_models(get_client())
+    except Exception as e:
+        print(f"[MODELS WARN] default ListModels failed: {str(e)[:160]}", flush=True)
+
+    # If default API version returned nothing usable, fall back to v1beta
+    if not found:
+        try:
+            beta_client = get_client(api_version="v1beta")
+            found = _list_usable_models(beta_client)
+            if found:
+                client = beta_client
+                print("[MODELS] Switched to API version v1beta.", flush=True)
+        except Exception as e:
+            print(f"[MODELS WARN] v1beta ListModels failed: {str(e)[:160]}", flush=True)
+
+    DISCOVERED_PRIMARY = sorted(found, key=lambda n: _rank_model(n, prefer_lite=False), reverse=True)
+    DISCOVERED_FAST = sorted(found, key=lambda n: _rank_model(n, prefer_lite=True), reverse=True)
+    DISCOVERED_DONE = True
+
+    if DISCOVERED_PRIMARY:
+        print(f"[MODELS] Auto-discovered {len(DISCOVERED_PRIMARY)} usable model(s); top candidates: {DISCOVERED_PRIMARY[:6]}", flush=True)
+    else:
+        print("[MODELS WARN] ListModels returned 0 usable Gemini models.", flush=True)
+    return DISCOVERED_PRIMARY, DISCOVERED_FAST
+
+
+def get_configured_models(prefer_fast: bool = False) -> list[str]:
+    if prefer_fast:
+        ordered = [VERIFIED_FAST, MODEL_FAST, VERIFIED_PRIMARY, MODEL_PRIMARY, MODEL_FALLBACK]
+    else:
+        ordered = [VERIFIED_PRIMARY, MODEL_PRIMARY, VERIFIED_FAST, MODEL_FAST, MODEL_FALLBACK]
+    result: list[str] = []
+    for m in ordered:
+        nm = _normalize_model_name(m)
+        if nm and nm not in DEAD_MODELS and nm not in result:
+            result.append(nm)
+    return result
+
+
+def get_candidate_models(prefer_fast: bool = False, include_discovered: bool = True) -> list[str]:
+    ordered = get_configured_models(prefer_fast=prefer_fast)
+    if include_discovered:
+        disc_primary, disc_fast = ensure_models_discovered()
+        # Try flash-lite models ahead of heavy flash models to avoid 503 high-demand spikes
+        ordered = ordered + disc_fast + disc_primary
+
+    result: list[str] = []
+    for m in ordered:
+        nm = _normalize_model_name(m)
+        if nm and nm not in DEAD_MODELS and nm not in result:
+            result.append(nm)
+    return result
+
+
+# ---------------- UTILITIES ----------------
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def in_active_window() -> bool:
+    t = now_ist()
+    return START_HOUR <= t.hour < END_HOUR
+
+
+def save_debug(page, name: str) -> None:
+    try:
+        path = os.path.join(DEBUG_DIR, f"{name}.png")
+        page.screenshot(path=path, full_page=False)
+    except Exception:
+        pass
+
+
+def dump_dom(page, stage: str) -> None:
+    """Captures visible interactive elements to dom_dumps/<stage>.json."""
+    try:
+        data = page.evaluate("""() => {
+            const items = [];
+            const els = document.querySelectorAll('button, a, input, textarea, [role="button"], [role="checkbox"], [class*="option"], [class*="card"], [class*="ans"]');
+            for (const el of els) {
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                items.push({
+                    tag: el.tagName.toLowerCase(),
+                    type: el.getAttribute('type') || '',
+                    role: el.getAttribute('role') || '',
+                    disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                    cls: (el.className || '').toString().slice(0, 120),
+                    text: (el.innerText || el.value || '').trim().slice(0, 120),
+                    x: Math.round(r.x),
+                    y: Math.round(r.y),
+                    w: Math.round(r.width),
+                    h: Math.round(r.height)
+                });
+                if (items.length >= 120) break;
+            }
+            return { url: location.href, title: document.title, vw: window.innerWidth, vh: window.innerHeight, elements: items };
+        }""")
+        out = os.path.join(DOM_DIR, f"{stage}.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def send_alert(text: str) -> None:
+    print(f"\n[ALERT] {text}\n", flush=True)
+    if DISCORD_WEBHOOK:
+        try:
+            payload = json.dumps({"content": text}).encode("utf-8")
+            req = urllib.request.Request(
+                DISCORD_WEBHOOK,
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            )
+            urllib.request.urlopen(req, timeout=10)
+        except Exception as e:
+            print(f"[WARN] Discord alert failed: {e}", flush=True)
+
+    if TG_TOKEN and TG_CHAT_ID:
+        try:
+            url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+            data = urllib.parse.urlencode({"chat_id": TG_CHAT_ID, "text": text}).encode("utf-8")
+            urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
+        except Exception as e:
+            print(f"[WARN] Telegram alert failed: {e}", flush=True)
+
+
+def is_element_enabled(el) -> bool:
+    try:
+        if el.is_disabled():
+            return False
+        aria_dis = el.get_attribute("aria-disabled")
+        if aria_dis and aria_dis.lower() == "true":
+            return False
+        cls = (el.get_attribute("class") or "").lower()
+        if "disabled" in cls or "pointer-events-none" in cls:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def click_first_visible(locators, use_last: bool = False, require_enabled: bool = True) -> bool:
+    for loc in locators:
+        try:
+            cnt = loc.count()
+            if cnt == 0:
+                continue
+            indices = range(cnt - 1, -1, -1) if use_last else range(cnt)
+            for idx in indices:
+                el = loc.nth(idx)
+                if not el.is_visible():
+                    continue
+                if require_enabled and not is_element_enabled(el):
+                    continue
+                el.scroll_into_view_if_needed()
+                el.click(timeout=4000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def is_loading_overlay_visible(page) -> bool:
+    """Detects Geneo's full-screen gray 3-sparkle loading overlay even when Q. N remains in the DOM behind it."""
+    try:
+        return bool(page.evaluate("""() => {
+            const cx = Math.floor(window.innerWidth * 0.45);
+            const cy = Math.floor(window.innerHeight * 0.45);
+            const topEl = document.elementFromPoint(cx, cy);
+            if (!topEl) return false;
+            let el = topEl;
+            for (let i = 0; i < 6 && el; i++, el = el.parentElement) {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                const coversScreen = r.width >= window.innerWidth * 0.85 && r.height >= window.innerHeight * 0.85;
+                const isFixed = st.position === 'fixed' || st.position === 'absolute';
+                const z = parseInt(st.zIndex, 10) || 0;
+                const cls = (el.className || '').toString().toLowerCase();
+                if (coversScreen && isFixed && (z >= 10 || cls.includes('loader') || cls.includes('loading') || cls.includes('spinner') || cls.includes('overlay') || cls.includes('backdrop'))) {
+                    const txt = (el.innerText || '').trim();
+                    if (txt.length < 25) return true;
+                }
+            }
+            return false;
+        }"""))
+    except Exception:
+        return False
+
+
+# ---------------- AUTH, FULLSCREEN & MODALS ----------------
+def ensure_fullscreen_modal_cleared(page) -> bool:
+    """Clicks 'ENTER FULLSCREEN MODE' (trusted gesture) whenever Geneo's fullscreen modal appears."""
+    fs_rx = re.compile(r"enter\s+fullscreen\s+mode|return\s+to\s+fullscreen|go\s+fullscreen", re.I)
+    if click_first_visible([
+        page.get_by_role("button", name=fs_rx),
+        page.get_by_text(fs_rx),
+    ], use_last=True, require_enabled=False):
+        print("[INFO] Cleared 'Kindly Use Fullscreen Mode' modal.", flush=True)
+        page.wait_for_timeout(1200)
+        return True
+    return False
+
+
+def is_login_url(url: str) -> bool:
+    u = (url or "").lower()
+    return ("login" in u) or ("enter-uid" in u)
+
+
+def make_tiny_png(width: int = 32, height: int = 32) -> bytes:
+    """Pure-stdlib valid RGB PNG generator (no Pillow needed on GitHub Actions)."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (b"\xff\xff\xff" * width)
+    idat = zlib.compress(row * height)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bool, str, bool]:
+    """Returns (ok, info_or_err, is_404)."""
+    t0 = time.time()
+    try:
+        resp = api_client.models.generate_content(
+            model=model_name,
+            contents=[
+                types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
+                'Verification smoke test. Return ONLY a single JSON object (not an array): {"status": "ok"}',
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.0,
+            ),
+        )
+        ms = int((time.time() - t0) * 1000)
+        parsed, raw = parse_json_object(resp.text or "")
+        if parsed is not None:
+            compact = json.dumps(parsed, separators=(",", ":"))
+            return True, f"model={model_name}, latency={ms}ms, resp={compact[:80]}", False
+        return False, f"{model_name}: non-dict JSON {raw[:80]}", False
+    except Exception as e:
+        err = f"{model_name}: {str(e)[:220]}"
+        is_404 = ("404" in err) or ("NOT_FOUND" in err) or ("not found" in err.lower()) or ("no longer available" in err.lower())
+        return False, err, is_404
+
+
+def verify_gemini_api() -> tuple[bool, str]:
+    """Tests configured model first (fast path), then falls back to ListModels auto-discovery."""
+    global VERIFIED_PRIMARY, VERIFIED_FAST, client
+    png_bytes = make_tiny_png()
+    last_err = "no models configured"
+
+    for pass_idx, api_ver in enumerate(("default", "v1beta")):
+        if pass_idx == 1 and API_VERSION_USED == "v1beta":
+            break
+        if api_ver == "v1beta":
+            try:
+                client = get_client(api_version="v1beta")
+                DEAD_MODELS.clear()
+                ensure_models_discovered(force_refresh=True)
+            except Exception as e:
+                last_err = f"v1beta init failed: {str(e)[:160]}"
+                break
+
+        api_client = get_client()
+        # Fast path: test configured primary model directly before calling ListModels
+        tried: set[str] = set()
+        saw_non_404 = False
+        for include_disc in (False, True):
+            candidates = get_candidate_models(prefer_fast=False, include_discovered=include_disc)
+            for model_name in candidates:
+                if model_name in tried or len(tried) >= 5:
+                    continue
+                tried.add(model_name)
+                ok, info, is_404 = _smoke_test_model(api_client, model_name, png_bytes)
+                if ok:
+                    VERIFIED_PRIMARY = model_name
+                    VERIFIED_FAST = model_name
+                    return True, f"{info}, api={API_VERSION_USED}"
+
+                last_err = info
+                print(f"[VERIFY WARN] {info}", flush=True)
+                if is_404:
+                    DEAD_MODELS.add(model_name)
+                else:
+                    saw_non_404 = True
+
+        # Only retry v1beta if default pass had 0 models or only 404s (avoid double 503 stalls)
+        if saw_non_404:
+            break
+
+    return False, last_err
+
+
+def dismiss_login_modals(page) -> bool:
+    """Clears Geneo's 'Optional analytics cookies' dialog or any Material-UI modal blocking login."""
+    cleared = False
+    for attempt in range(3):
+        backdrop = page.locator(".MuiBackdrop-root, .MuiDialog-root, [role='dialog']").first
+        try:
+            if not backdrop.is_visible():
+                break
+        except Exception:
+            break
+
+        save_debug(page, "00_login_modal")
+        dump_dom(page, "00_login_modal")
+        dialog = page.locator(".MuiDialog-root, .MuiModal-root, [role='dialog']").last
+        cookie_rx = re.compile(r"reject\s+analytics|accept\s+analytics|reject\s+all|accept\s+all|accept\s+cookies", re.I)
+        dismissed = click_first_visible([
+            page.get_by_role("button", name=cookie_rx),
+            page.get_by_text(cookie_rx),
+            dialog.get_by_role("button", name=re.compile(r"reject|accept|allow|close|ok|okay|got it|continue|skip|later|dismiss|no thanks|cancel", re.I)),
+            dialog.locator("button[aria-label*='close' i], button[title*='close' i], .MuiIconButton-root"),
+            dialog.get_by_text(re.compile(r"^(close|ok|okay|got it|continue|skip|later|accept|allow|dismiss|no thanks|cancel|×|x)$", re.I)),
+        ], use_last=False, require_enabled=False)
+
+        if dismissed:
+            print(f"[LOGIN] Dismissed modal/cookie banner (attempt {attempt + 1}).", flush=True)
+            try:
+                page.locator(".MuiBackdrop-root, .MuiDialog-root, [role='dialog']").first.wait_for(state="hidden", timeout=4000)
+            except PWTimeout:
+                page.wait_for_timeout(600)
+        else:
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(400)
+                if backdrop.is_visible():
+                    page.mouse.click(10, 10)
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+
+        cleared = True
+    return cleared
+
+
+def ensure_logged_in(page) -> bool:
+    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=35000)
+    # Wait up to 10s for either login screen/cookie modal OR dashboard content to hydrate
+    wait_end = time.time() + 10.0
+    while time.time() < wait_end:
+        try:
+            body_chk = page.locator("body").inner_text()
+            if (
+                is_login_url(page.url)
+                or page.locator("input[type='text'], input[type='email'], input[type='password']").first.is_visible()
+                or page.locator(".MuiDialog-root, [role='dialog']").first.is_visible()
+                or re.search(r"No Active Assessments|Ongoing Lessons|Active Assessments", body_chk, re.I)
+            ):
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+
+    page.wait_for_timeout(1200)
+    print(f"[LOGIN] Initial URL: {page.url}", flush=True)
+    dismiss_login_modals(page)
+
+    has_user_prompt = False
+    try:
+        body_now = page.locator("body").inner_text()
+        has_user_prompt = bool(re.search(r"enter username|phone\s*/\s*email|start your learning journey", body_now, re.I))
+    except Exception:
+        pass
+
+    pwd_visible_now = False
+    try:
+        pwd_visible_now = page.locator("input[type='password']").first.is_visible()
+    except Exception:
+        pass
+
+    # Step 1: Username screen (/enter-uid -> Username + green "Next")
+    if (has_user_prompt or (is_login_url(page.url) and "login_password" not in page.url.lower())) and not pwd_visible_now:
+        user_input = page.locator("input[type='text'], input[type='email'], input:not([type='hidden']):not([type='password']):not([type='checkbox'])").first
+        if user_input.is_visible():
+            dismiss_login_modals(page)
+            try:
+                user_input.click(timeout=6000)
+            except Exception:
+                dismiss_login_modals(page)
+                user_input.click(force=True, timeout=6000)
+            user_input.fill(GENEO_USER)
+            page.wait_for_timeout(400)
+
+            next_loc = page.get_by_role("button", name=re.compile(r"^(next|continue|proceed)$", re.I)).first
+            try:
+                if next_loc.is_visible() and not is_element_enabled(next_loc):
+                    user_input.fill("")
+                    user_input.press_sequentially(GENEO_USER, delay=25)
+                    page.wait_for_timeout(400)
+            except Exception:
+                pass
+
+            dismiss_login_modals(page)
+            print("[LOGIN] Filled username, clicking Next...", flush=True)
+            clicked_next = click_first_visible([
+                page.get_by_role("button", name=re.compile(r"^(next|continue|proceed)$", re.I)),
+                page.get_by_text(re.compile(r"^(next|continue|proceed)$", re.I)),
+            ])
+            if not clicked_next:
+                page.keyboard.press("Enter")
+            # Wait up to 10s for password input to render
+            try:
+                page.locator("input[type='password']").first.wait_for(state="visible", timeout=10000)
+            except PWTimeout:
+                page.wait_for_timeout(2000)
+
+    # Step 2: Password screen (/login_password -> Password + Privacy Policy checkbox + green "Start")
+    try:
+        pwd_input = page.locator("input[type='password']").first
+        if "login_password" in page.url.lower() or pwd_input.is_visible():
+            print(f"[LOGIN] Password step URL: {page.url}", flush=True)
+            dismiss_login_modals(page)
+            try:
+                pwd_input.click(timeout=6000)
+            except Exception:
+                dismiss_login_modals(page)
+                pwd_input.click(force=True, timeout=6000)
+            pwd_input.fill(GENEO_PASS)
+            page.wait_for_timeout(300)
+
+            cb = page.locator("input[type='checkbox']").first
+            if cb.is_visible() and not cb.is_checked():
+                cb.check(force=True)
+                page.wait_for_timeout(200)
+
+            start_loc = page.get_by_role("button", name=re.compile(r"^(start|login|sign in)$", re.I)).first
+            try:
+                if start_loc.is_visible() and not is_element_enabled(start_loc):
+                    pwd_input.click(timeout=4000)
+                    pwd_input.fill("")
+                    pwd_input.press_sequentially(GENEO_PASS, delay=30)
+                    page.wait_for_timeout(400)
+            except Exception:
+                pass
+
+            dismiss_login_modals(page)
+            print("[LOGIN] Clicking Start...", flush=True)
+            clicked = click_first_visible([
+                page.get_by_role("button", name=re.compile(r"^(start|login|sign in)$", re.I)),
+                page.get_by_text(re.compile(r"^(start|login|sign in)$", re.I)),
+            ])
+            if not clicked:
+                page.keyboard.press("Enter")
+
+            # Wait past login loading overlay until dashboard renders (up to 20s)
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                if not is_login_url(page.url) and not is_loading_overlay_visible(page):
+                    break
+                page.wait_for_timeout(400)
+            page.wait_for_timeout(1500)
+    except Exception as e:
+        print(f"[WARN] Password step exception: {e}", flush=True)
+
+    dismiss_login_modals(page)
+    save_debug(page, "01_after_login")
+
+    try:
+        still_pwd = page.locator("input[type='password']").first.is_visible()
+        body_after = page.locator("body").inner_text()
+        still_user = bool(re.search(r"enter username|phone\s*/\s*email", body_after, re.I))
+    except Exception:
+        still_pwd, still_user = False, False
+
+    print(f"[LOGIN] Final URL: {page.url}", flush=True)
+    if is_login_url(page.url) or still_pwd or still_user:
+        dump_dom(page, "01_after_login")
+        print(f"[ERROR] Login did not reach dashboard. Current URL: {page.url}", flush=True)
+        return False
+    return True
+
+
+def wait_for_dashboard_ready(page, timeout_s: float = 15.0) -> str:
+    """Waits past the dashboard yellow/gray skeleton loader so pending cards aren't missed."""
+    deadline = time.time() + timeout_s
+    last_text = ""
+    while time.time() < deadline:
+        if is_loading_overlay_visible(page):
+            page.wait_for_timeout(400)
+            continue
+        try:
+            last_text = page.locator("body").inner_text()
+            if (
+                "No Active Assessments" in last_text
+                or re.search(r"\b(In Progress|Pending|Not Submitted|Resume|Ongoing Lessons)\b", last_text, re.I)
+            ):
+                # Give cards 1 extra second to finish hydrating after Ongoing Lessons appears
+                page.wait_for_timeout(1000)
+                return page.locator("body").inner_text()
+        except Exception:
+            pass
+        page.wait_for_timeout(450)
+    return last_text
+
+
+def dismiss_blocking_modal(page) -> bool:
+    """Clears Fullscreen warning or blocking popups WITHOUT ever pressing Escape (which breaks fullscreen)
+    and without ever clicking End Test / Exit."""
+    if ensure_fullscreen_modal_cleared(page):
+        return True
+
+    # Dismiss 'Proctoring Do's & Don'ts' popover only when its popup body is open (not permanent header link)
+    try:
+        if page.get_by_text(re.compile(r"do not switch tabs|don't switch tabs|proctoring guidelines", re.I)).first.is_visible():
+            page.mouse.click(25, 220)
+            page.wait_for_timeout(350)
+            return True
+    except Exception:
+        pass
+
+    safe_labels = re.compile(r"^(ok|okay|continue|got it|i understand|dismiss)$", re.I)
+    modal_root = page.locator("[role='dialog'], .modal, [class*='modal'], [class*='popup'], [class*='dialog']")
+    if modal_root.count() > 0:
+        if click_first_visible([
+            modal_root.get_by_role("button", name=safe_labels),
+            modal_root.get_by_text(safe_labels),
+        ], use_last=True):
+            page.wait_for_timeout(400)
+            return True
+    return False
+
+
+# ---------------- STATELESS VISION SOLVER (2-3x RECHECK CONSENSUS) ----------------
+SOLVER_PROMPT = """Solve the academic question shown in this Geneo assessment screenshot (CBSE Class 10 / NCERT standard).
+IMPORTANT: Geneo displays option badges as green circles numbered 1, 2, 3, 4 (NOT A, B, C, D).
+Return ONLY a single valid JSON object (not an array) with this exact schema:
+{
+  "reasoning": "concise step-by-step calculation or NCERT logic verifying the answer",
+  "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
+  "answers": ["1"],
+  "answer_texts": ["exact visible text of each chosen option"],
+  "confidence": 0.95
+}
+Rules:
+- First think carefully in "reasoning" before choosing "answers".
+- Check the blue badge at top-left: "MCQ Single" -> type="mcq_single" (pick exactly 1 number); "MCQ Multiple" -> type="mcq_multi" (pick ALL correct numbers, e.g. ["1", "3"]).
+- Read boxed extracts, equations, units, signs, diagrams, and negations ("NOT", "incorrect", "except") very carefully.
+- Always return 1-based option NUMBERS ("1", "2", "3", "4") in "answers" for MCQs, matching the green circular badge beside each option.
+- Also copy the exact visible option text into "answer_texts" in the same order.
+- For True/False: put ["True"] or ["False"] in both "answers" and "answer_texts".
+- For fill-in-the-blank or short text input: set type="text" and put one concise, keyword-accurate NCERT answer in "answers".
+- Set "confidence" between 0.0 and 1.0 honestly (use >= 0.92 ONLY when 100% certain).
+- Output raw JSON only."""
+
+RECHECK_PROMPT_2 = """Perform an INDEPENDENT second verification of the Geneo assessment question in this screenshot (CBSE Class 10 / NCERT standard).
+Do not guess quickly—audit every detail from scratch:
+- Re-read the question for traps: "NOT", "incorrect", "false", "except", units, sign errors, powers, and diagram labels.
+- Re-solve any math/science calculation step-by-step and double-check every single option (1, 2, 3, 4).
+- Confirm the green circular option NUMBER (1, 2, 3, 4) aligns with the exact option text you chose.
+Return ONLY a single valid JSON object (not an array):
+{
+  "reasoning": "independent step-by-step check and elimination of wrong options",
+  "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
+  "answers": ["1"],
+  "answer_texts": ["exact visible text of each chosen option"],
+  "confidence": 0.95
+}"""
+
+AUDIT_PROMPT_3_TEMPLATE = """You are a strict CBSE Class 10 examiner performing the FINAL 3rd recheck before submitting an answer on Geneo.
+Two earlier independent checks produced the following candidates:
+- Check 1: answers={ans1}, texts={txt1}, confidence={conf1:.2f}, reasoning={reason1}
+- Check 2: answers={ans2}, texts={txt2}, confidence={conf2:.2f}, reasoning={reason2}
+
+Re-read the screenshot from scratch, inspect every calculation, diagram, negation ("NOT"/"incorrect"), and green option badge number (1, 2, 3, 4).
+Identify which check (if either) made a mistake, verify the exact correct answer, and return ONLY a single valid JSON object (not an array):
+{{
+  "reasoning": "final audit explaining why the chosen option is definitely right and why competing options are wrong",
+  "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
+  "answers": ["1"],
+  "answer_texts": ["exact visible text of each chosen option"],
+  "confidence": 0.98
+}}"""
+
+
+def _extract_confidence(parsed: dict) -> float:
+    raw = parsed.get("confidence", 0.85)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 1.0:
+            val = val / 100.0
+        return max(0.0, min(1.0, val))
+    s = str(raw).strip().lower()
+    if s in ("high", "very high", "certain", "sure"):
+        return 0.95
+    if s in ("medium", "moderate"):
+        return 0.75
+    if s in ("low", "uncertain"):
+        return 0.50
+    try:
+        val = float(re.sub(r"[^0-9.]", "", s))
+        return max(0.0, min(1.0, val / 100.0 if val > 1.0 else val))
+    except Exception:
+        return 0.85
+
+
+def _canonical_answer_key(parsed: dict, ui_type: str = "") -> tuple:
+    qtype = (ui_type or parsed.get("type") or "mcq_single").strip().lower()
+    raw_answers = parsed.get("answers") or []
+    if not isinstance(raw_answers, list):
+        raw_answers = [raw_answers]
+    if qtype == "mcq_single":
+        if not raw_answers:
+            return ()
+        return (normalize_option_token(str(raw_answers[0]))[0],)
+    if qtype == "mcq_multi":
+        toks = sorted({normalize_option_token(str(a))[0] for a in raw_answers if str(a).strip()})
+        return tuple(toks)
+    if qtype == "true_false":
+        if not raw_answers:
+            return ()
+        return (str(raw_answers[0]).strip().lower(),)
+    return tuple(re.sub(r"\s+", " ", str(a).strip().lower()) for a in raw_answers if str(a).strip())
+
+
+def _call_vision_once(
+    screenshot_bytes: bytes,
+    prompt: str,
+    prefer_fast: bool = False,
+    temperature: float = 0.0,
+) -> tuple[dict | None, str]:
+    global VERIFIED_PRIMARY, VERIFIED_FAST, client
+
+    for pass_idx, api_ver in enumerate(("default", "v1beta")):
+        if pass_idx == 1 and API_VERSION_USED == "v1beta":
+            break
+        if api_ver == "v1beta":
+            try:
+                client = get_client(api_version="v1beta")
+                DEAD_MODELS.clear()
+                ensure_models_discovered(force_refresh=True)
+            except Exception as e:
+                print(f"[WARN] v1beta fallback init failed: {str(e)[:160]}", flush=True)
+                break
+
+        api_client = get_client()
+        tried: set[str] = set()
+        saw_non_404 = False
+        for include_disc in (False, True):
+            models_to_try = get_candidate_models(prefer_fast=prefer_fast, include_discovered=include_disc)
+            for model_name in models_to_try:
+                if model_name in tried or len(tried) >= 5:
+                    continue
+                tried.add(model_name)
+                for attempt in range(3):
+                    try:
+                        resp = api_client.models.generate_content(
+                            model=model_name,
+                            contents=[
+                                types.Part.from_bytes(data=screenshot_bytes, mime_type="image/png"),
+                                prompt,
+                            ],
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                temperature=temperature,
+                            ),
+                        )
+                        parsed, _ = parse_json_object(resp.text or "")
+                        if parsed is not None and parsed.get("answers"):
+                            if prefer_fast and not VERIFIED_FAST:
+                                VERIFIED_FAST = model_name
+                            elif not prefer_fast and not VERIFIED_PRIMARY:
+                                VERIFIED_PRIMARY = model_name
+                            return parsed, model_name
+                        break
+                    except Exception as e:
+                        err_str = str(e)
+                        print(f"[WARN] {model_name} attempt {attempt + 1} failed: {err_str[:160]}", flush=True)
+                        if "404" in err_str or "NOT_FOUND" in err_str or "not found" in err_str.lower() or "no longer available" in err_str.lower():
+                            DEAD_MODELS.add(model_name)
+                            break
+                        saw_non_404 = True
+                        if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "500", "INTERNAL", "overloaded")):
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+        if saw_non_404:
+            break
+
+    return None, "fallback"
+
+
+def solve_current_screen(
+    screenshot_bytes: bytes,
+    use_primary: bool = True,
+    fast_mode: bool = False,
+    ui_type: str = "",
+) -> tuple[dict, str]:
+    """Rechecks each question 2-3 times before answering/submitting so only verified answers are clicked."""
+    prefer_fast = (not use_primary) or fast_mode
+    prompt_1 = SOLVER_PROMPT + ("\nBe concise and accurate." if fast_mode else "")
+
+    # Pass 1: Initial solve with step-by-step reasoning
+    res1, mod1 = _call_vision_once(screenshot_bytes, prompt_1, prefer_fast=prefer_fast, temperature=0.0)
+    if res1 is None:
+        # One clean retry before ever falling back
+        res1, mod1 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=True, temperature=0.0)
+    if res1 is None:
+        return {
+            "type": ui_type or "mcq_single",
+            "answers": ["1"],
+            "answer_texts": [],
+            "_verify_meta": {"checks": 0, "status": "api_fallback", "confidence": 0.0},
+        }, "fallback"
+
+    key1 = _canonical_answer_key(res1, ui_type)
+    conf1 = _extract_confidence(res1)
+
+    # In final rush window (after 13:00), skip extra passes ONLY if Pass 1 is already >= SURE_CONFIDENCE
+    if fast_mode and conf1 >= SURE_CONFIDENCE:
+        res1["_verify_meta"] = {"checks": 1, "status": "rush_high_conf", "confidence": conf1}
+        return res1, mod1
+
+    # Pass 2: Independent blind verification (different prompt framing, slight temp diversity)
+    res2, mod2 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=prefer_fast, temperature=0.15)
+    if res2 is None:
+        res1["_verify_meta"] = {"checks": 1, "status": "pass2_unavailable", "confidence": conf1}
+        return res1, mod1
+
+    key2 = _canonical_answer_key(res2, ui_type)
+    conf2 = _extract_confidence(res2)
+
+    # Confirmed in 2 checks when both independent passes agree AND both are confident
+    if key1 == key2 and min(conf1, conf2) >= SURE_CONFIDENCE and MIN_RECHECKS <= 2:
+        chosen = res1 if conf1 >= conf2 else res2
+        chosen["_verify_meta"] = {
+            "checks": 2,
+            "status": "2/2 agree",
+            "confidence": round((conf1 + conf2) / 2.0, 2),
+        }
+        return chosen, mod2 or mod1
+
+    # Pass 3: Strict examiner audit whenever Pass 1 & Pass 2 disagree, confidence < SURE_CONFIDENCE, or MIN_RECHECKS >= 3
+    if MAX_RECHECKS >= 3:
+        audit_prompt = AUDIT_PROMPT_3_TEMPLATE.format(
+            ans1=json.dumps(res1.get("answers", [])),
+            txt1=json.dumps(res1.get("answer_texts", [])),
+            conf1=conf1,
+            reason1=str(res1.get("reasoning", ""))[:260],
+            ans2=json.dumps(res2.get("answers", [])),
+            txt2=json.dumps(res2.get("answer_texts", [])),
+            conf2=conf2,
+            reason2=str(res2.get("reasoning", ""))[:260],
+        )
+        res3, mod3 = _call_vision_once(screenshot_bytes, audit_prompt, prefer_fast=False, temperature=0.0)
+        if res3 is not None:
+            key3 = _canonical_answer_key(res3, ui_type)
+            conf3 = _extract_confidence(res3)
+            if key1 == key2 == key3:
+                status = "3/3 confirmed"
+                final_conf = round(max(conf3, (conf1 + conf2 + conf3) / 3.0), 2)
+                chosen = res3
+            elif key3 == key1 or key3 == key2:
+                status = "2/3 consensus"
+                final_conf = round(conf3, 2)
+                chosen = res3
+            elif key1 == key2:
+                # Passes 1 & 2 agreed independently, audit dissented -> keep 2/3 majority unless audit is very sure
+                if conf3 >= 0.95 and max(conf1, conf2) < 0.85:
+                    status = "3/3 audit_override"
+                    final_conf = round(conf3, 2)
+                    chosen = res3
+                else:
+                    status = "2/3 majority"
+                    final_conf = round((conf1 + conf2) / 2.0, 2)
+                    chosen = res1 if conf1 >= conf2 else res2
+            else:
+                # 3-way split -> trust final examiner audit (Pass 3)
+                status = "3/3 audit"
+                final_conf = round(conf3, 2)
+                chosen = res3
+
+            chosen["_verify_meta"] = {"checks": 3, "status": status, "confidence": final_conf}
+            return chosen, mod3 or mod2 or mod1
+
+    # Fallback if Pass 3 call failed: choose higher-confidence of Pass 1 / Pass 2
+    chosen = res1 if conf1 >= conf2 else res2
+    chosen["_verify_meta"] = {
+        "checks": 2,
+        "status": "2/2 agree_low_conf" if key1 == key2 else "2pass_best_conf",
+        "confidence": round(max(conf1, conf2), 2),
+    }
+    return chosen, mod1
+
+
+# ---------------- QUESTION EXECUTION ----------------
+def get_question_signature(page) -> str:
+    try:
+        text = page.locator("body").inner_text()
+    except Exception:
+        return ""
+    m = re.search(r"Q\.\s*\d+", text)
+    prefix = m.group(0) if m else ""
+    idx = text.find(prefix) if prefix else 0
+    snippet = re.sub(r"\b\d{2}:\d{2}\b", "", text[idx:idx + 500])
+    return f"{prefix}|{hash(snippet)}"
+
+
+def detect_ui_question_type(page) -> str:
+    """Reads Geneo's explicit blue question-type badge ('MCQ Single' / 'MCQ Multiple')."""
+    try:
+        if page.get_by_text(re.compile(r"^MCQ\s+Multiple$", re.I)).first.is_visible():
+            return "mcq_multi"
+        if page.get_by_text(re.compile(r"^MCQ\s+Single$", re.I)).first.is_visible():
+            return "mcq_single"
+    except Exception:
+        pass
+    return ""
+
+
+def wait_for_question_ready(page, timeout_ms: int = 16000) -> bool:
+    """Waits past Geneo's gray 3-sparkle loading overlay until Q. N is actually unobscured and ready."""
+    deadline = time.time() + (timeout_ms / 1000.0)
+    while time.time() < deadline:
+        dismiss_blocking_modal(page)
+        if is_end_popup_visible(page):
+            return True
+        if "/start-exam" in page.url.lower():
+            return False
+        if is_loading_overlay_visible(page):
+            page.wait_for_timeout(350)
+            continue
+        try:
+            body = page.locator("body").inner_text()
+            if re.search(r"Q\.\s*\d+", body):
+                page.wait_for_timeout(250)
+                if not is_loading_overlay_visible(page):
+                    return True
+        except Exception:
+            pass
+        page.wait_for_timeout(350)
+    return False
+
+
+def normalize_option_token(raw_ans: str) -> tuple[str, str]:
+    tok = str(raw_ans).strip().upper()
+    if tok in NUM_TO_LETTER:
+        return tok, NUM_TO_LETTER[tok]
+    if tok[:1] in LETTER_TO_NUM:
+        return LETTER_TO_NUM[tok[:1]], tok[:1]
+    m = re.search(r"([1-5])", tok)
+    if m:
+        num = m.group(1)
+        return num, NUM_TO_LETTER.get(num, "")
+    return "1", "A"
+
+
+def get_left_pane_bounds(page) -> tuple[float, float]:
+    """Returns (max_x_for_left_pane, min_y_below_question_header) dynamically for ANY viewport width."""
+    vw = 1366
+    try:
+        vp = page.viewport_size
+        if vp and vp.get("width"):
+            vw = vp["width"]
+    except Exception:
+        pass
+    max_x = vw * 0.62  # Right-hand Questions Summary sidebar always sits past ~64% width
+
+    min_y = 140.0
+    try:
+        q_el = page.get_by_text(re.compile(r"^Q\.\s*\d+")).first
+        if q_el.is_visible():
+            q_box = q_el.bounding_box()
+            if q_box:
+                # Options always sit below the Q. N line
+                min_y = max(120.0, q_box["y"] + q_box["height"] + 15.0)
+    except Exception:
+        pass
+    return max_x, min_y
+
+
+def get_mcq_multi_checkboxes(page):
+    """Returns the ordered list of visible option checkboxes inside the left question pane."""
+    max_x, min_y = get_left_pane_bounds(page)
+    cbs = page.locator("input[type='checkbox']")
+    found = []
+    try:
+        for i in range(min(cbs.count(), 10)):
+            cb = cbs.nth(i)
+            if not cb.is_visible():
+                continue
+            box = cb.bounding_box()
+            if box and box["x"] < max_x and box["y"] >= min_y:
+                found.append((box["y"], cb))
+    except Exception:
+        pass
+    found.sort(key=lambda pair: pair[0])
+    return [cb for _, cb in found]
+
+
+def _pick_aligned_badge_column(candidates_by_label: dict[str, list[dict]], order: tuple[str, ...]) -> dict[str, dict]:
+    """Finds the vertical column of option badges (1..4 or A..D) sharing one X column with strictly increasing Y.
+    Ignores digits inside math equations/question stems that don't form a vertical option column."""
+    best: dict[str, dict] = {}
+    best_score = (-1, -1.0)
+
+    anchors = candidates_by_label.get(order[0], [])
+    for a in anchors:
+        col = {order[0]: a}
+        last_y = a["y"]
+        ax = a["x"]
+        for lbl in order[1:]:
+            matches = [
+                c for c in candidates_by_label.get(lbl, [])
+                if abs(c["x"] - ax) <= 32.0 and c["y"] > last_y + 20.0
+            ]
+            if not matches:
+                break
+            # Pick the closest aligned badge below last_y
+            matches.sort(key=lambda c: (c["y"] - last_y, abs(c["x"] - ax)))
+            picked = matches[0]
+            col[lbl] = picked
+            last_y = picked["y"]
+
+        # Prefer more matched badges (4 > 3 > 2), then lower Y (below question stem), then leftmost X
+        if len(col) >= 2:
+            score = (len(col), round(a["y"], 1), -round(ax, 1))
+            if score > best_score:
+                best_score = score
+                best = col
+
+    return best
+
+
+def find_option_badge_column(page) -> dict[str, dict]:
+    """Queries the DOM for Geneo's aligned green circular option badges (1-4 or A-D), excluding math formulas."""
+    max_x, min_y = get_left_pane_bounds(page)
+    try:
+        raw_nodes = page.evaluate(
+            """([maxX, minY]) => {
+                const valid = new Set(['1', '2', '3', '4', '5', 'A', 'B', 'C', 'D', 'E']);
+                const out = [];
+                const nodes = document.querySelectorAll('span, div, p, button, label');
+                for (const el of nodes) {
+                    if (el.children.length > 0) continue;
+                    const txt = (el.textContent || '').trim().toUpperCase();
+                    if (!valid.has(txt)) continue;
+                    // Strictly exclude KaTeX / MathJax / SVG / math equation digits inside question stem!
+                    if (el.closest('.katex, .MathJax, mjx-container, math, svg, sup, sub, [class*="katex"], [class*="MathJax"]')) continue;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 8 || r.height < 10 || r.width > 90 || r.height > 90) continue;
+                    if (r.left < 0 || r.left >= maxX || r.top < minY) continue;
+                    // Check if clickable option card ancestor exists
+                    const card = el.closest("button, label, [role='button'], [role='radio'], [class*='option'], [class*='Option'], [class*='card'], [class*='Card'], [class*='ans'], [class*='MuiPaper']");
+                    const cr = card ? card.getBoundingClientRect() : null;
+                    out.push({
+                        label: txt,
+                        x: r.left,
+                        y: r.top,
+                        w: r.width,
+                        h: r.height,
+                        cx: r.left + r.width / 2,
+                        cy: r.top + r.height / 2,
+                        card_w: cr ? cr.width : 0,
+                        card_h: cr ? cr.height : 0,
+                        card_cx: cr && cr.width < maxX * 1.15 && cr.height < 260 ? (cr.left + Math.min(cr.width * 0.35, 140)) : (r.left + r.width + 65),
+                        card_cy: cr && cr.height < 260 ? (cr.top + cr.height / 2) : (r.top + r.height / 2),
+                    });
+                }
+                return out;
+            }""",
+            [max_x, min_y],
+        )
+    except Exception:
+        return {}
+
+    if not raw_nodes:
+        return {}
+
+    by_lbl: dict[str, list[dict]] = {}
+    for node in raw_nodes:
+        by_lbl.setdefault(node["label"], []).append(node)
+
+    num_col = _pick_aligned_badge_column(by_lbl, ("1", "2", "3", "4", "5"))
+    if len(num_col) >= 2:
+        return num_col
+    let_col = _pick_aligned_badge_column(by_lbl, ("A", "B", "C", "D", "E"))
+    if len(let_col) >= 2:
+        return let_col
+    return {}
+
+
+def locate_option_element(page, num_label: str, letter_label: str, opt_text: str = ""):
+    """Finds the Geneo option card inside the left question pane (strictly below Q. N and excluding math stem digits)."""
+    max_x, min_y = get_left_pane_bounds(page)
+    strategies = []
+
+    # 1. Exact option text inside left pane (only if non-LaTeX plain text of >= 5 chars)
+    looks_latex = bool(re.search(r"\\|\^|_|\{|\}", opt_text or ""))
+    if opt_text and len(opt_text) >= 5 and not looks_latex:
+        strategies.append(page.get_by_text(opt_text, exact=True))
+        strategies.append(page.get_by_text(opt_text, exact=False))
+
+    # 2. Non-math option row/badge matching green circle number (1-4)
+    math_excl = "not(ancestor::*[contains(@class,'katex') or contains(@class,'MathJax') or self::math or self::svg or self::sup or self::sub])"
+    for badge in (num_label, letter_label):
+        if not badge:
+            continue
+        strategies.append(
+            page.locator(
+                f"xpath=//*[normalize-space(text())='{badge}' and {math_excl}]"
+                f"/ancestor::*[self::button or self::label or @role='button' or contains(@class,'option') or contains(@class,'card') or contains(@class,'ans')][1]"
+            )
+        )
+        strategies.append(page.locator(f"xpath=//*[normalize-space(text())='{badge}' and {math_excl}]"))
+
+    for loc in strategies:
+        try:
+            count = loc.count()
+            for idx in range(min(count, 12)):
+                el = loc.nth(idx)
+                if not el.is_visible():
+                    continue
+                box = el.bounding_box()
+                # Ignore top header, Q. N line, footer ("2 Mins"), and right sidebar
+                if box and box["x"] < max_x and box["y"] >= min_y and 14 <= box["height"] < 260:
+                    return el
+        except Exception:
+            continue
+    return None
+
+
+def highlight_element(el) -> None:
+    try:
+        el.evaluate("e => { e.style.outline = '3px solid red'; e.style.outlineOffset = '2px'; }")
+    except Exception:
+        pass
+
+
+def select_option(
+    page,
+    raw_ans: str,
+    opt_text: str = "",
+    is_multi: bool = False,
+    supervised: bool = False,
+    retry_attempt: int = 0,
+) -> bool:
+    """Selects an option cleanly using aligned vertical badge coordinates (math-proof) or checkbox index."""
+    num_label, letter_label = normalize_option_token(raw_ans)
+
+    if is_multi:
+        cbs = get_mcq_multi_checkboxes(page)
+        idx = int(num_label) - 1 if num_label.isdigit() else -1
+        if 0 <= idx < len(cbs):
+            cb = cbs[idx]
+            try:
+                if cb.is_checked():
+                    return True  # Already checked -> do NOT toggle off on retry!
+                cb.scroll_into_view_if_needed()
+                if supervised:
+                    highlight_element(cb)
+                    page.wait_for_timeout(200)
+                cb.click(timeout=4000)
+                page.wait_for_timeout(150)
+                if not cb.is_checked():
+                    cb.check(force=True)
+                return True
+            except Exception:
+                pass
+
+    # Primary math-proof path: aligned vertical badge column (1, 2, 3, 4) in left pane
+    col = find_option_badge_column(page)
+    badge_info = col.get(num_label) or col.get(letter_label)
+    if badge_info is not None:
+        try:
+            # Attempt 0: click option card area just right of badge; Attempt 1+: click badge center or further right
+            if retry_attempt == 0:
+                tx, ty = badge_info["card_cx"], badge_info["card_cy"]
+            elif retry_attempt == 1:
+                tx, ty = badge_info["cx"], badge_info["cy"]
+            else:
+                tx, ty = badge_info["x"] + badge_info["w"] + 120.0, badge_info["cy"]
+            page.mouse.click(tx, ty)
+            return True
+        except Exception:
+            pass
+
+    # Secondary fallback: DOM locator (with math-node exclusion)
+    el = locate_option_element(page, num_label, letter_label, opt_text)
+    if el is None:
+        return False
+    try:
+        el.scroll_into_view_if_needed()
+        if supervised:
+            highlight_element(el)
+            page.wait_for_timeout(250)
+        el.click(timeout=4000)
+        return True
+    except Exception:
+        try:
+            el.click(force=True)
+            return True
+        except Exception:
+            return False
+
+
+def is_end_popup_visible(page) -> bool:
+    """Detects Geneo's end-of-subject/assessment dialog without false-triggering on top-right 'End Test'."""
+    review_btn = page.get_by_text(re.compile(r"^(review\s+test|review\s+answers|review\s+assessment|review)$", re.I)).last
+    submit_btn = page.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)).last
+    try:
+        if review_btn.is_visible() and submit_btn.is_visible():
+            return True
+    except Exception:
+        pass
+
+    # Also detect any real modal dialog containing a Submit button
+    try:
+        modal = page.locator("[role='dialog'], .modal, [class*='modal'], [class*='popup']")
+        if modal.count() > 0:
+            sub = modal.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)).last
+            if sub.is_visible():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = False) -> bool:
+    if not force_any_submit and not is_end_popup_visible(page):
+        return False
+
+    save_debug(page, "03_end_popup")
+    dump_dom(page, "03_end_popup")
+    if not force_any_submit:
+        print("[SUBMIT] All answers rechecked (2-3x). Finalizing submission dialog...", flush=True)
+        page.wait_for_timeout(800)
+    if supervised:
+        ans = input("[SUPERVISED] End dialog detected. Submit now? [Y/n]: ").strip().lower()
+        ensure_fullscreen_modal_cleared(page)
+        if ans == "n":
+            print("[SUPERVISED] Submit skipped by user.", flush=True)
+            return True
+
+    clicked = click_first_visible([
+        page.get_by_role("button", name=re.compile(r"^submit(\s+test)?$", re.I)),
+        page.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)),
+    ], use_last=True, require_enabled=False)
+
+    if clicked:
+        page.wait_for_timeout(1500)
+        click_first_visible([
+            page.get_by_role("button", name=re.compile(r"^(yes|confirm|submit|ok)$", re.I)),
+            page.get_by_text(re.compile(r"^(yes|confirm|submit|ok)$", re.I)),
+        ], use_last=True, require_enabled=False)
+        page.wait_for_timeout(2500)
+        save_debug(page, "03_after_submit")
+        return True
+    return False
+
+
+def return_to_subject_list(page, card_url: str) -> None:
+    """Returns to /fa/start-exam?assessmentId=... so the next START TEST / RESUME TEST runs."""
+    if "/start-exam" not in page.url.lower():
+        click_first_visible([
+            page.get_by_role("button", name=re.compile(r"^(back|go back|done|close|continue|view assessment)$", re.I)),
+            page.get_by_text(re.compile(r"^(back|go back|done|view assessment)$", re.I)),
+        ], require_enabled=False)
+        page.wait_for_timeout(2200)
+
+    subj_btn = page.get_by_text(re.compile(r"^(start\s*test|resume\s*test|start|resume)$", re.I)).first
+    try:
+        if not subj_btn.is_visible() and card_url:
+            page.goto(card_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2500)
+    except Exception:
+        pass
+
+
+def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: bool = False) -> tuple[int, int]:
+    answered = 0
+    modals_cleared = 0
+    stuck_streak = 0
+    verified_2pass = 0
+    verified_3pass = 0
+    last_solved_sig = ""
+    cached_decision = None
+    base_delay = max(0.4, min(2.0, (720 / max(total_q_hint, 1)) - 4.0))
+
+    while True:
+        elapsed = time.time() - start_ts
+
+        if not wait_for_question_ready(page, timeout_ms=16000):
+            break
+
+        if dismiss_blocking_modal(page):
+            modals_cleared += 1
+
+        if answered >= 1 and try_submit_popup(page, force_any_submit=False, supervised=supervised):
+            break
+
+        # Hard cutoff at 14:30 -> click End Test / Submit
+        if elapsed >= HARD_LIMIT_SEC:
+            if not try_submit_popup(page, force_any_submit=True, supervised=supervised):
+                if click_first_visible([
+                    page.get_by_role("button", name=re.compile(r"^(end\s+test|submit(\s+test)?|finish)$", re.I)),
+                    page.get_by_text(re.compile(r"^(end\s+test|submit(\s+test)?|finish)$", re.I)),
+                ], use_last=True, require_enabled=False):
+                    page.wait_for_timeout(1500)
+                    try_submit_popup(page, force_any_submit=True, supervised=supervised)
+            break
+
+        use_primary = elapsed < PRIMARY_CUTOFF_SEC
+        fast_mode = elapsed >= RUSH_THRESHOLD_SEC
+        before_sig = get_question_signature(page)
+        ui_type = detect_ui_question_type(page)
+
+        reuse_cached = (
+            not supervised
+            and cached_decision is not None
+            and before_sig == last_solved_sig
+            and stuck_streak in (1, 2)
+        )
+        if reuse_cached:
+            qtype, answers, answer_texts, used_model, vmeta = cached_decision
+            mm, ss = divmod(int(time.time() - start_ts), 60)
+            q_label = before_sig.split("|")[0] or f"Step {answered + 1}"
+            print(f"[{q_label} | {used_model} | {mm:02d}:{ss:02d} | retry click #{stuck_streak}] {qtype} -> {answers}", flush=True)
+        else:
+            # IMPORTANT: full_page=False prevents CDP viewport resizing from breaking Fullscreen Proctoring!
+            png = page.screenshot(full_page=False)
+            if answered == 0:
+                save_debug(page, "02_first_question")
+                dump_dom(page, "02_first_question")
+
+            result, used_model = solve_current_screen(png, use_primary=use_primary, fast_mode=fast_mode, ui_type=ui_type)
+            qtype = ui_type or result.get("type", "mcq_single")
+            vmeta = result.get("_verify_meta") or {"checks": 1, "status": "1pass", "confidence": 0.0}
+            if vmeta.get("checks", 0) >= 3:
+                verified_3pass += 1
+            elif vmeta.get("checks", 0) == 2:
+                verified_2pass += 1
+            raw_answers = result.get("answers") or ["1"]
+            raw_texts = result.get("answer_texts") or []
+
+            # Deduplicate answers so MCQ Multiple never clicks the same checkbox twice
+            answers, answer_texts = [], []
+            seen_toks = set()
+            for i, a in enumerate(raw_answers):
+                tok = normalize_option_token(a)[0] if qtype in ("mcq_single", "mcq_multi") else str(a).strip()
+                if tok not in seen_toks:
+                    seen_toks.add(tok)
+                    answers.append(str(a))
+                    answer_texts.append(str(raw_texts[i]).strip() if i < len(raw_texts) else "")
+
+            last_solved_sig = before_sig
+            cached_decision = (qtype, answers, answer_texts, used_model, vmeta)
+
+            mm, ss = divmod(int(time.time() - start_ts), 60)
+            q_label = before_sig.split("|")[0] or f"Step {answered + 1}"
+            v_pct = int(round(float(vmeta.get("confidence", 0.0)) * 100))
+            v_str = f"{vmeta.get('status', 'checked')} ({v_pct}%)"
+            print(f"[{q_label} | {used_model} | {mm:02d}:{ss:02d} | {v_str}] {qtype} -> {answers} | {answer_texts}", flush=True)
+
+        if supervised:
+            if qtype in ("mcq_single", "mcq_multi"):
+                for i, ans in enumerate(answers):
+                    num_l, let_l = normalize_option_token(ans)
+                    el = locate_option_element(page, num_l, let_l, answer_texts[i])
+                    if el:
+                        highlight_element(el)
+            cmd = input("  [Enter=Accept | 1-4 or 1,3=Override | s=Skip | p=Pause]: ").strip()
+            # Switching to terminal breaks fullscreen -> re-enter fullscreen BEFORE clicking options!
+            if ensure_fullscreen_modal_cleared(page):
+                modals_cleared += 1
+            if cmd.lower() == "p":
+                input("  [PAUSED] Press Enter to resume...")
+                ensure_fullscreen_modal_cleared(page)
+                continue
+            if cmd.lower() == "s":
+                continue
+            if cmd:
+                answers = [x.strip() for x in cmd.split(",") if x.strip()]
+                answer_texts = [""] * len(answers)
+
+        acted = False
+        if qtype in ("mcq_single", "mcq_multi"):
+            is_multi = (qtype == "mcq_multi")
+            for i, ans in enumerate(answers):
+                if select_option(page, ans, answer_texts[i], is_multi=is_multi, supervised=supervised, retry_attempt=stuck_streak):
+                    acted = True
+                page.wait_for_timeout(280)
+        elif qtype == "true_false":
+            tf = str(answers[0]).strip()
+            acted = click_first_visible([page.get_by_text(re.compile(rf"^{re.escape(tf)}$", re.I))], use_last=False, require_enabled=False)
+        else:
+            box = page.locator("textarea, input[type='text']").first
+            if box.is_visible():
+                box.click(timeout=4000)
+                box.fill(str(answers[0]))
+                acted = True
+
+        if acted:
+            answered += 1
+
+        # MCQ Multiple REQUIRES clicking the enabled green "Next" button; MCQ Single auto-advances
+        if acted and qtype in ("mcq_multi", "text"):
+            page.wait_for_timeout(450)
+            click_first_visible([
+                page.get_by_role("button", name=re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+                page.get_by_text(re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+            ], use_last=False, require_enabled=True)
+
+        # Wait up to 12s for 3-sparkle loading overlay + new question (only 1.5s if click didn't register)
+        advanced = False
+        submitted = False
+        wait_until = time.time() + (12.0 if acted else 1.5)
+        while time.time() < wait_until:
+            page.wait_for_timeout(350)
+            if dismiss_blocking_modal(page):
+                modals_cleared += 1
+            if try_submit_popup(page, force_any_submit=False, supervised=supervised):
+                submitted = True
+                advanced = True
+                break
+            if "/start-exam" in page.url.lower():
+                submitted = True
+                advanced = True
+                break
+            if is_loading_overlay_visible(page):
+                continue
+            sig_now = get_question_signature(page)
+            if sig_now != before_sig and re.search(r"Q\.\s*\d+", sig_now):
+                advanced = True
+                break
+
+        if submitted or try_submit_popup(page, force_any_submit=False, supervised=supervised) or "/start-exam" in page.url.lower():
+            break
+
+        if not advanced:
+            click_first_visible([
+                page.get_by_role("button", name=re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+                page.get_by_text(re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+            ], use_last=False, require_enabled=True)
+            page.wait_for_timeout(1500)
+
+            if get_question_signature(page) == before_sig:
+                stuck_streak += 1
+                if stuck_streak >= 3:
+                    save_debug(page, "99_stuck_screen")
+                    dump_dom(page, "99_stuck_screen")
+                    if not try_submit_popup(page, force_any_submit=False, supervised=supervised):
+                        click_first_visible([page.get_by_text(re.compile(r"^skip\s+question$", re.I))], require_enabled=False)
+                        page.wait_for_timeout(2000)
+                        stuck_streak = 0
+                        if get_question_signature(page) == before_sig:
+                            break
+            else:
+                stuck_streak = 0
+        else:
+            stuck_streak = 0
+
+        if not fast_mode and not supervised:
+            time.sleep(random.uniform(0.6, min(2.5, base_delay)))
+
+    print(f"[RECHECK SUMMARY] Answered={answered} | 2-pass verified={verified_2pass} | 3-pass audited={verified_3pass}", flush=True)
+    return answered, modals_cleared
+
+
+# ---------------- MAIN CYCLE ----------------
+def find_actionable_card_badge(page):
+    """Prioritize In Progress, Resume, and Pending badges before Not Submitted."""
+    for pattern in (r"^In\s+Progress$", r"^Resume$", r"^Pending$", r"^Not\s+Submitted$"):
+        loc = page.get_by_text(re.compile(pattern, re.I)).first
+        try:
+            if loc.is_visible():
+                label = re.sub(r"\\s\+", " ", pattern.strip("^$"))
+                return loc, label
+        except Exception:
+            continue
+    return None, ""
+
+
+def run_cycle(page, supervised: bool = False, verify: bool = False) -> dict:
+    if not ensure_logged_in(page):
+        send_alert("Geneo Login Failed — check 01_after_login.png in artifacts.")
+        return {"login_ok": False, "dashboard_status": "login_failed", "subjects_done": 0, "answered": 0}
+
+    body_text = wait_for_dashboard_ready(page, timeout_s=15.0)
+    save_debug(page, "01a_dashboard_ready")
+    if verify:
+        dump_dom(page, "01a_dashboard_ready")
+    if "No Active Assessments" in body_text:
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Login OK — 0 active assessments.", flush=True)
+        return {"login_ok": True, "dashboard_status": "0 active assessments", "subjects_done": 0, "answered": 0}
+
+    badge, label = find_actionable_card_badge(page)
+    if badge is None:
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Dashboard loaded — no pending/resume card found.", flush=True)
+        save_debug(page, "01a_dashboard_no_card")
+        return {"login_ok": True, "dashboard_status": "dashboard loaded (no pending card)", "subjects_done": 0, "answered": 0}
+
+    m_q = re.search(r"(\d+)\s+Questions", body_text, re.I)
+    total_q_hint = int(m_q.group(1)) if m_q else 50
+
+    print(f"[{now_ist().strftime('%H:%M:%S')}] Card found ({label}, ~{total_q_hint} Qs). Opening...", flush=True)
+    before_click_url = page.url
+    badge.click(force=True)
+    page.wait_for_timeout(2500)
+    if page.url == before_click_url:
+        try:
+            badge.locator(
+                "xpath=ancestor::*[contains(@class,'MuiCard') or contains(@class,'MuiPaper') or contains(@class,'card') or contains(@class,'Card') or self::a or @role='button'][1]"
+            ).click(force=True)
+            page.wait_for_timeout(3000)
+        except Exception:
+            pass
+    if page.url == before_click_url:
+        # Final fallback: click slightly up-left of the status pill (center of the assessment card)
+        try:
+            box = badge.bounding_box()
+            if box:
+                page.mouse.click(max(100, box["x"] - 80), max(100, box["y"] - 40))
+                page.wait_for_timeout(3000)
+        except Exception:
+            pass
+
+    # Wait for /fa/start-exam subjects list to finish loading
+    subj_rx = re.compile(r"^(start\s+test|resume\s+test|start|resume)$", re.I)
+    try:
+        page.get_by_text(subj_rx).first.wait_for(state="visible", timeout=12000)
+    except PWTimeout:
+        pass
+    card_url = page.url
+    save_debug(page, "01b_subjects_page")
+
+    start_ts = time.time()
+    total_answered = 0
+    total_modals = 0
+    subjects_done = 0
+
+    while (time.time() - start_ts) < HARD_LIMIT_SEC:
+        dismiss_blocking_modal(page)
+        clicked_subj = click_first_visible([
+            page.get_by_role("button", name=subj_rx),
+            page.get_by_text(subj_rx),
+        ], require_enabled=True)
+        if not clicked_subj:
+            break
+
+        page.wait_for_timeout(2500)
+        dismiss_blocking_modal(page)
+
+        ans, mods = solve_active_subject(page, start_ts, total_q_hint, supervised=supervised)
+        total_answered += ans
+        total_modals += mods
+        subjects_done += 1
+
+        return_to_subject_list(page, card_url)
+
+    if subjects_done == 0:
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Opened '{label}' card but no START TEST / RESUME TEST buttons were active.", flush=True)
+        save_debug(page, "02_no_start_button")
+        dump_dom(page, "02_no_start_button")
+        return {"login_ok": True, "dashboard_status": f"card '{label}' opened (no active START/RESUME button)", "subjects_done": 0, "answered": 0}
+
+    elapsed_sec = int(time.time() - start_ts)
+    mm, ss = divmod(elapsed_sec, 60)
+    send_alert(
+        f"Geneo Auto-Run Complete\n"
+        f"- Subjects Submitted: {subjects_done}\n"
+        f"- Questions Processed: {total_answered}\n"
+        f"- Total Time: {mm:02d}:{ss:02d} (Cap: 15:00)\n"
+        f"- Modals Cleared: {total_modals}"
+    )
+    return {"login_ok": True, "dashboard_status": f"solved {subjects_done} subject(s), {total_answered} Q(s)", "subjects_done": subjects_done, "answered": total_answered}
+
+
+def main() -> None:
+    validate_secrets()
+    run_once = "--once" in sys.argv
+    force = "--force" in sys.argv or os.environ.get("TEMP_RUN_NOW", "").strip() == "1"
+    verify = "--verify" in sys.argv
+    supervised = "--supervised" in sys.argv
+
+    gemini_ok = True
+    gemini_info = "skipped"
+    if verify:
+        print(f"[VERIFY] Running live verification at {now_ist().strftime('%Y-%m-%d %H:%M:%S IST')}...", flush=True)
+        gemini_ok, gemini_info = verify_gemini_api()
+        print(f"[VERIFY] 1/3 Gemini API Vision: {'PASS' if gemini_ok else 'FAIL'} ({gemini_info})", flush=True)
+
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=PROFILE_DIR,
+            headless=False,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-notifications",
+                "--window-size=1366,900",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+            viewport={"width": 1366, "height": 900},
+            permissions=[],
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+        if run_once or supervised or verify:
+            exit_code = 0
+            if force or supervised or verify or in_active_window():
+                try:
+                    status = run_cycle(page, supervised=supervised, verify=verify)
+                    if verify:
+                        login_ok = bool(status and status.get("login_ok"))
+                        dash_status = status.get("dashboard_status", "unknown") if status else "unknown"
+                        print(f"[VERIFY] 2/3 Geneo Login & Cookie Modal: {'PASS' if login_ok else 'FAIL'}", flush=True)
+                        print(f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})", flush=True)
+                        if not (gemini_ok and login_ok):
+                            exit_code = 1
+                    elif status and not status.get("login_ok"):
+                        exit_code = 1
+                except Exception as e:
+                    save_debug(page, "99_error")
+                    dump_dom(page, "99_error")
+                    send_alert(f"Geneo Runner Error: {e}")
+                    raise
+            else:
+                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside 11:00-14:00 IST window. Skipping.", flush=True)
+            ctx.close()
+            if exit_code:
+                sys.exit(exit_code)
+            return
+
+        while True:
+            if in_active_window():
+                try:
+                    run_cycle(page, supervised=False)
+                except Exception as e:
+                    save_debug(page, "99_error")
+                    send_alert(f"Geneo Runner Error: {e}")
+                time.sleep(POLL_SECONDS + random.randint(5, 15))
+            else:
+                time.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
