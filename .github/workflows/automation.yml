@@ -8,8 +8,8 @@ on:
     # --- Mon-Sat 11:30 AM - 3:00 PM ---
     # 11:30 - 12:00: every 15 mins
     - cron: '30,45 11 * * 1-6'
-    # 12:00 - 2:00 PM (peak): every 5 mins
-    - cron: '*/5 12,13 * * 1-6'
+    # 12:00 - 2:00 PM (peak): every 10 mins
+    - cron: '*/10 12,13 * * 1-6'
     # 2:00 - 3:00 PM: every 10 mins
     - cron: '*/10 14 * * 1-6'
 
