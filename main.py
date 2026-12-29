@@ -63,8 +63,10 @@ DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-START_HOUR = 11           # 11:00 AM IST
-END_HOUR = 14             # 2:00 PM IST hard stop (zero checks after 2:00 PM)
+# Active solve windows (IST, minutes from midnight) — hard stop even if a run starts late
+WEEKDAY_WINDOW = (11 * 60 + 30, 15 * 60)  # Mon-Sat 11:30 - 15:00
+SAT_EXTRA_WINDOW = (18 * 60, 19 * 60)     # Sat 18:00 - 19:00
+SUN_WINDOW = (13 * 60, 14 * 60)           # Sun 13:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
@@ -255,7 +257,15 @@ def now_ist() -> datetime:
 
 def in_active_window() -> bool:
     t = now_ist()
-    return START_HOUR <= t.hour < END_HOUR
+    day = t.weekday()  # Mon=0 ... Sat=5, Sun=6
+    mins = t.hour * 60 + t.minute
+    if day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1]:
+        return True
+    if day == 5 and SAT_EXTRA_WINDOW[0] <= mins < SAT_EXTRA_WINDOW[1]:
+        return True
+    if day == 6 and SUN_WINDOW[0] <= mins < SUN_WINDOW[1]:
+        return True
+    return False
 
 
 def save_debug(page, name: str) -> None:
@@ -1722,7 +1732,7 @@ def main() -> None:
                     send_alert(f"Geneo Runner Error: {e}")
                     raise
             else:
-                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside 11:00-14:00 IST window. Skipping.", flush=True)
+                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside active IST window (Mon-Sat 11:30-15:00, Sat 18:00-19:00, Sun 13:00-14:00). Skipping.", flush=True)
             ctx.close()
             if exit_code:
                 sys.exit(exit_code)
