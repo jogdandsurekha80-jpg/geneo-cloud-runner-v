@@ -122,7 +122,7 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1/chat/completions"
 # Generic OpenAI-compatible provider (Together, Fireworks, NVIDIA NIM, Hugging Face router, local vLLM, ...).
 # Configure CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if the endpoint needs auth).
 _custom_name_raw = re.sub(r"[^a-z0-9_-]+", "-", env_str("CUSTOM_AI_NAME", "custom").lower()).strip("-") or "custom"
-if _custom_name_raw in {"gemini", "openrouter", "cerebras", "groq"}:
+if _custom_name_raw in {"gemini", "openrouter", "cerebras", "groq", "bypassed"}:
     _custom_name_raw = f"{_custom_name_raw}-custom"
 CUSTOM_AI_NAME = _custom_name_raw
 CUSTOM_AI_API_KEY = env_str("CUSTOM_AI_API_KEY")
@@ -176,8 +176,26 @@ if _custom_base_url and CUSTOM_AI_MODELS:
         "models": CUSTOM_AI_MODELS,
     }
 
-_DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom"
-_DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom"
+# bypassed.sh (OpenAI-compatible). Free-pass model deepseek-v4.1-flash-unlocked-free is documented
+# as text-only; paid unlocked models (e.g. deepseek-v4.1-flash-unlocked) can accept image input.
+BYPASSED_API_KEY = env_str("BYPASSED_API_KEY")
+BYPASSED_BASE_URL = env_str("BYPASSED_BASE_URL", "https://api.bypassed.sh/v1")
+BYPASSED_MODELS = _split_csv(
+    env_str("BYPASSED_MODELS", "")
+    or env_str("BYPASSED_MODEL", "")
+    or "deepseek-v4.1-flash-unlocked-free"
+)
+_bypassed_base_url = _normalize_openai_url(BYPASSED_BASE_URL)
+if BYPASSED_API_KEY and _bypassed_base_url and BYPASSED_MODELS:
+    VISION_PROVIDERS["bypassed"] = {
+        "kind": "openai",
+        "api_key": BYPASSED_API_KEY,
+        "base_url": _bypassed_base_url,
+        "models": BYPASSED_MODELS,
+    }
+
+_DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom,bypassed"
+_DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom,bypassed"
 AI_PROVIDER_ORDER = _split_csv(env_str("AI_PROVIDER_ORDER", _DEFAULT_PROVIDER_ORDER).lower())
 AI_PROVIDER_ORDER_FAST = _split_csv(env_str("AI_PROVIDER_ORDER_FAST", _DEFAULT_PROVIDER_ORDER_FAST).lower())
 AI_CROSS_PROVIDER_RECHECK = env_bool("AI_CROSS_PROVIDER_RECHECK", True)
@@ -233,8 +251,9 @@ def validate_secrets() -> None:
     if not VISION_PROVIDERS:
         raise RuntimeError(
             "No AI provider configured. Add at least one provider: GEMINI_API_KEY (or GEMINI_KEYS), "
-            "OPENROUTER_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, or CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS "
-            "(+ CUSTOM_AI_API_KEY if required). Set them in .env locally or Settings -> Secrets and variables -> Actions."
+            "OPENROUTER_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, BYPASSED_API_KEY, or CUSTOM_AI_BASE_URL + "
+            "CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if required). Set them in .env locally or "
+            "Settings -> Secrets and variables -> Actions."
         )
 
 
@@ -2384,6 +2403,8 @@ def main() -> None:
         model_counts.append(f"groq_models={len(GROQ_MODELS)}")
     if CUSTOM_AI_NAME in VISION_PROVIDERS:
         model_counts.append(f"{CUSTOM_AI_NAME}_models={len(CUSTOM_AI_MODELS)}")
+    if "bypassed" in VISION_PROVIDERS:
+        model_counts.append(f"bypassed_models={len(BYPASSED_MODELS)}")
     print(
         f"[ROUTER] Providers: {' -> '.join(normal_order) or 'none'} | fast: {' -> '.join(fast_order) or 'none'} | "
         f"cross-provider recheck={'on' if AI_CROSS_PROVIDER_RECHECK else 'off'} | {', '.join(model_counts)}",

@@ -22,6 +22,7 @@ Plus **at least one** AI provider below.
 | **Cerebras** | `CEREBRAS_API_KEY` | `qwen-3.8-27b` | https://cloud.cerebras.ai |
 | **Groq** (fast) | `GROQ_API_KEY` | `qwen/qwen3.8-27b` | https://console.groq.com/keys |
 | **Custom OpenAI-compatible** | Secret: `CUSTOM_AI_API_KEY` (required for hosted endpoints like WireSeal). Variables: `CUSTOM_AI_BASE_URL`, `CUSTOM_AI_MODELS`, optional `CUSTOM_AI_NAME` | Any vision models supported by that endpoint | Together, Fireworks, NVIDIA NIM, Hugging Face router, self-hosted vLLM, etc. |
+| **bypassed.sh** | Secret: `BYPASSED_API_KEY`. Optional variables: `BYPASSED_MODELS` (default `deepseek-v4.1-flash-unlocked-free`), `BYPASSED_BASE_URL` (default `https://api.bypassed.sh/v1`) | `deepseek-v4.1-flash-unlocked-free` (free pass), or paid `deepseek-v4.1-flash-unlocked` / `deepseek-v4.1-flash-unlocked-fast` | https://bypassed.sh (get a key in the dashboard / Keys page) |
 
 `CUSTOM_AI_BASE_URL` may be either a base URL (e.g. `https://api.together.xyz/v1`) or a full `.../chat/completions` URL. `CUSTOM_AI_MODELS` is a comma-separated list. `CUSTOM_AI_API_KEY` is read **only from repository Secrets**; putting it in Variables leaves it empty in the workflow and leaks it on a public repo.
 
@@ -55,10 +56,23 @@ WireSeal's free pools can also return `429` with `retry_after` (for example when
 - `404 combo_not_found` — that `wireseal/combo/<slug>` is not saved in your WireSeal account.
 - `422 zdr_route_unavailable` — the combo requires ZDR routes that are not connected. Edit the combo to disable ZDR-only or use connected models, or connect the required providers (e.g. Vaaya, Munito) at https://wireseal.dev/keys.
 
+### Example: bypassed.sh as an additional provider
+
+Add the secret:
+
+- `BYPASSED_API_KEY` = your bypassed.sh API key
+
+Optional variables (defaults shown):
+
+- `BYPASSED_BASE_URL` = `https://api.bypassed.sh/v1`
+- `BYPASSED_MODELS` = `deepseek-v4.1-flash-unlocked-free`
+
+**Important — free-pass model is text-only:** bypassed.sh documents `deepseek-v4.1-flash-unlocked-free` as a text-only free pass (no image input, no paid fallbacks, max two concurrent requests across keys). The Geneo runner sends a screenshot with every AI request, so the free model cannot drive vision answers and will be skipped/marked unavailable. Paid models `deepseek-v4.1-flash-unlocked` and `deepseek-v4.1-flash-unlocked-fast` (prepaid, per-token billing) list image input when enabled on the active route; to try them, set `BYPASSED_MODELS` to `deepseek-v4.1-flash-unlocked` (or `deepseek-v4.1-flash-unlocked-fast`). The provider only activates when `BYPASSED_API_KEY` is set and sits last in the default provider order.
+
 ## How Routing Works
 
-- **Normal order:** `gemini -> openrouter -> cerebras -> groq -> custom`
-- **Fast/rush order:** `groq -> gemini -> cerebras -> openrouter -> custom`
+- **Normal order:** `gemini -> openrouter -> cerebras -> groq -> custom -> bypassed`
+- **Fast/rush order:** `groq -> gemini -> cerebras -> openrouter -> custom -> bypassed`
 - **Fallback + health tracking:**
   - Invalid key / auth error: provider disabled for the current run.
   - Missing/retired model (404) or vision-unsupported model: model marked dead for the run.
@@ -73,8 +87,8 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AI_PROVIDER_ORDER` | `gemini,openrouter,cerebras,groq,custom` | Provider priority for normal passes |
-| `AI_PROVIDER_ORDER_FAST` | `groq,gemini,cerebras,openrouter,custom` | Provider priority after the fast/rush cutoff |
+| `AI_PROVIDER_ORDER` | `gemini,openrouter,cerebras,groq,custom,bypassed` | Provider priority for normal passes |
+| `AI_PROVIDER_ORDER_FAST` | `groq,gemini,cerebras,openrouter,custom,bypassed` | Provider priority after the fast/rush cutoff |
 | `AI_CROSS_PROVIDER_RECHECK` | `true` | Set `false` to disable cross-provider Pass 2 |
 | `GEMINI_MODEL_PRIMARY` | `gemini-helium` | Gemini primary model (e.g. `gemini-4-carbon` on a paid tier) |
 | `GEMINI_MODEL_FALLBACK` | `gemini-4-hydrogen` | Gemini smart fallback |
@@ -83,6 +97,8 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 | `CEREBRAS_MODELS` | `qwen-3.8-27b` | Comma-separated Cerebras models |
 | `GROQ_MODELS` | `qwen/qwen3.8-27b` | Comma-separated Groq models |
 | `CUSTOM_AI_NAME` | `custom` | Label for the custom provider in logs |
+| `BYPASSED_BASE_URL` | `https://api.bypassed.sh/v1` | bypassed.sh API base URL |
+| `BYPASSED_MODELS` | `deepseek-v4.1-flash-unlocked-free` | Comma-separated bypassed.sh model IDs |
 | `AI_REQUEST_TIMEOUT` | `90` | Per-request timeout in seconds |
 | `AI_PROVIDER_COOLDOWN_SEC` | `120` | Provider cooldown after 5xx/network errors |
 | `AI_MODEL_COOLDOWN_SEC` | `120` | Model cooldown after 429/bad responses |

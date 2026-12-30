@@ -84,6 +84,10 @@ jobs:
           CUSTOM_AI_BASE_URL: ${{ vars.CUSTOM_AI_BASE_URL || secrets.CUSTOM_AI_BASE_URL }}
           CUSTOM_AI_MODELS: ${{ vars.CUSTOM_AI_MODELS || secrets.CUSTOM_AI_MODELS }}
           CUSTOM_AI_NAME: ${{ vars.CUSTOM_AI_NAME || secrets.CUSTOM_AI_NAME }}
+          # bypassed.sh (OpenAI-compatible; free-pass model is text-only)
+          BYPASSED_API_KEY: ${{ secrets.BYPASSED_API_KEY }}
+          BYPASSED_BASE_URL: ${{ vars.BYPASSED_BASE_URL || secrets.BYPASSED_BASE_URL }}
+          BYPASSED_MODELS: ${{ vars.BYPASSED_MODELS || secrets.BYPASSED_MODELS }}
           # Optional routing/model overrides (Settings -> Variables; empty = built-in defaults)
           GEMINI_MODEL_PRIMARY: ${{ vars.GEMINI_MODEL_PRIMARY }}
           GEMINI_MODEL_FAST: ${{ vars.GEMINI_MODEL_FAST }}
