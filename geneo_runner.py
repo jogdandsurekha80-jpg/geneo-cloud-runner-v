@@ -2418,6 +2418,13 @@ def main() -> None:
             "(repository secret, not a Variable).",
             flush=True,
         )
+    if "bypassed" in VISION_PROVIDERS and all(m == "deepseek-v4.1-flash-unlocked-free" for m in BYPASSED_MODELS):
+        print(
+            "[ROUTER WARN] bypassed.sh free-pass model deepseek-v4.1-flash-unlocked-free is text-only and ignores "
+            "image input, so it cannot answer vision checks. Set BYPASSED_MODELS (Variables) to a paid vision model "
+            "such as deepseek-v4.1-flash-unlocked to use bypassed.sh for screenshots, or rely on another provider.",
+            flush=True,
+        )
     run_once = "--once" in sys.argv
     force = "--force" in sys.argv or os.environ.get("TEMP_RUN_NOW", "").strip() == "1"
     verify = "--verify" in sys.argv

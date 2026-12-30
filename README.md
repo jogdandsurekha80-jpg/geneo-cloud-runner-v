@@ -67,7 +67,7 @@ Optional variables (defaults shown):
 - `BYPASSED_BASE_URL` = `https://api.bypassed.sh/v1`
 - `BYPASSED_MODELS` = `deepseek-v4.1-flash-unlocked-free`
 
-**Important — free-pass model is text-only:** bypassed.sh documents `deepseek-v4.1-flash-unlocked-free` as a text-only free pass (no image input, no paid fallbacks, max two concurrent requests across keys). The Geneo runner sends a screenshot with every AI request, so the free model cannot drive vision answers and will be skipped/marked unavailable. Paid models `deepseek-v4.1-flash-unlocked` and `deepseek-v4.1-flash-unlocked-fast` (prepaid, per-token billing) list image input when enabled on the active route; to try them, set `BYPASSED_MODELS` to `deepseek-v4.1-flash-unlocked` (or `deepseek-v4.1-flash-unlocked-fast`). The provider only activates when `BYPASSED_API_KEY` is set and sits last in the default provider order.
+**Important — free-pass model is text-only:** bypassed.sh documents `deepseek-v4.1-flash-unlocked-free` as a text-only free pass (no image input, no paid fallbacks, max two concurrent requests across keys). Tested live: it answers text prompts correctly but silently ignores screenshots (replies as if no image was attached). The Geneo runner sends a screenshot with every AI request, so the free model cannot drive vision answers and will be skipped/marked unavailable. Paid models `deepseek-v4.1-flash-unlocked` and `deepseek-v4.1-flash-unlocked-fast` (prepaid, per-token billing) list image input when enabled on the active route; to try them, set `BYPASSED_MODELS` to `deepseek-v4.1-flash-unlocked` (or `deepseek-v4.1-flash-unlocked-fast`). The provider only activates when `BYPASSED_API_KEY` is set and sits last in the default provider order.
 
 ## How Routing Works
 
