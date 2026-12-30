@@ -60,16 +60,17 @@ if not GEMINI_KEYS and GEMINI_API_KEY:
 GEMINI_KEY_INDEX = 0
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001:free").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip()
 GITHUB_MODELS_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_MODELS_MODEL = os.environ.get("GITHUB_MODEL", "microsoft/phi-4-multimodal-instruct").strip()
 
-# Verified model chain: gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-flash-latest
-MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-2.5-flash").strip()
-MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-2.5-flash-lite").strip()
-MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "gemini-flash-latest").strip()
+# Verified model chain (all free-tier): gemini-helium (smartest) -> gemini-4-hydrogen (smart fallback) -> gemini-3.5-flash-lite (fast)
+# For paid tiers, set GEMINI_MODEL_PRIMARY=gemini-4-carbon or gemini-4-neon.
+MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-helium").strip()
+MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip()
+MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "gemini-4-hydrogen").strip()
 DEAD_MODELS: set[str] = set()
 DISCOVERED_PRIMARY: list[str] = []
 DISCOVERED_FAST: list[str] = []
@@ -176,6 +177,8 @@ def _rank_model(name: str, prefer_lite: bool) -> tuple:
     is_lite = ("flash-lite" in nl) or ("lite" in nl)
     is_flash = "flash" in nl
     is_pro = "pro" in nl
+    is_helium = "helium" in nl
+    is_hydrogen = "hydrogen" in nl
     is_preview = ("preview" in nl) or ("-exp" in nl) or ("experimental" in nl)
     is_latest_alias = nl.endswith("-latest")
 
@@ -184,12 +187,16 @@ def _rank_model(name: str, prefer_lite: bool) -> tuple:
             tier = 4
         elif is_flash:
             tier = 3
-        elif is_pro:
+        elif is_helium or is_hydrogen:
             tier = 2
         else:
             tier = 1
     else:
-        if is_flash and not is_lite:
+        if is_helium:
+            tier = 6
+        elif is_hydrogen:
+            tier = 5
+        elif is_flash and not is_lite:
             tier = 4
         elif is_flash and is_lite:
             tier = 3
@@ -261,7 +268,7 @@ def get_configured_models(prefer_fast: bool = False) -> list[str]:
     if prefer_fast:
         ordered = [VERIFIED_FAST, MODEL_FAST, VERIFIED_PRIMARY, MODEL_PRIMARY, MODEL_FALLBACK]
     else:
-        ordered = [VERIFIED_PRIMARY, MODEL_PRIMARY, VERIFIED_FAST, MODEL_FAST, MODEL_FALLBACK]
+        ordered = [VERIFIED_PRIMARY, MODEL_PRIMARY, MODEL_FALLBACK, VERIFIED_FAST, MODEL_FAST]
     result: list[str] = []
     for m in ordered:
         nm = _normalize_model_name(m)
@@ -593,7 +600,6 @@ def verify_gemini_api() -> tuple[bool, str]:
                 ok, info, is_404 = _smoke_test_model(api_client, model_name, png_bytes)
                 if ok:
                     VERIFIED_PRIMARY = model_name
-                    VERIFIED_FAST = model_name
                     return True, f"{info}, api={API_VERSION_USED}"
 
                 last_err = info
