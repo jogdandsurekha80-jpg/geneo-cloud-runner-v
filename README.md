@@ -122,6 +122,18 @@ Keep these points in mind for hands-off operation:
 - Every scheduled run needs at least one working **vision-capable** AI provider in repository Secrets/Variables. A provider that returns HTTP 200 but ignores the screenshot does **not** count: verification now sends a 4-quadrant color test image and requires `top_left=red` and `bottom_right=yellow`, so text-only models fail the smoke test.
 - Repository secrets persist across runs; never store API keys in Variables on a public repo.
 
+## Mobile Control (GitHub Mobile)
+
+Open the pinned issue **Geneo Mobile Control** (#1) from the GitHub Mobile app (or mobile browser) and comment one of these commands:
+
+- `/status` — show schedule workflow state and the last 5 runs
+- `/run` — run Geneo now (`--force --verify`; solves if an assessment is active)
+- `/pause` — disable automatic scheduled runs
+- `/resume` — re-enable automatic scheduled runs (also use this if GitHub auto-disabled the schedule after 60 days)
+- `/help` — show the command list
+
+Commands are handled by `.github/workflows/mobile-control.yml`. Only comments from the repository owner on an issue labelled `geneo-control` are accepted; the bot replies on the same issue.
+
 ## Verification
 
 Manually run the workflow from **Actions -> Geneo Cloud Runner -> Run workflow**. It runs with `--force --verify`, smoke-tests **all** configured AI providers with the color-quadrant vision check, and passes if **at least one** works (it also checks Geneo login and dashboard access). Scheduled runs do not pass `--force` or `--verify`.
