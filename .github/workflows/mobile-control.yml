@@ -1,0 +1,102 @@
+name: Geneo Mobile Control
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+jobs:
+  control:
+    # Only the repository owner can command this issue, and only on an issue labelled "geneo-control".
+    if: >
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.login == github.repository_owner &&
+      contains(github.event.issue.labels.*.name, 'geneo-control')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Handle mobile command
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          body="${COMMENT_BODY//$'\r'/}"
+          cmd="$(printf '%s\n' "$body" | head -n 1 | awk '{print tolower($1)}')"
+
+          reply() {
+            gh issue comment "$ISSUE_NUMBER" --body "$1" >/dev/null
+          }
+
+          workflow_state() {
+            gh api "repos/$GH_REPO/actions/workflows/geneo.yml" --jq '.state' 2>/dev/null || echo "unknown"
+          }
+
+          usage() {
+            reply "$(cat <<'EOF'
+          **Geneo Mobile Control commands**
+
+          - `/status` — schedule state + last 5 runs
+          - `/run` — run Geneo now (force + verify; also solves if an assessment is active)
+          - `/pause` — pause automatic scheduled runs
+          - `/resume` — resume automatic scheduled runs
+          - `/help` — show this message
+
+          Schedule (IST): Mon-Sat 11:30-15:00, Sat 18:00-19:00, Sun 13:00-14:00.
+          EOF
+          )"
+          }
+
+          case "$cmd" in
+            /help)
+              usage
+              ;;
+            /status)
+              state="$(workflow_state)"
+              runs="$(gh run list --workflow=geneo.yml --limit 5 \
+                --json databaseId,event,status,conclusion,createdAt,url \
+                --jq '.[] | "- [#\(.databaseId)](\(.url)) — event=`\(.event)`, status=`\(.status)`, conclusion=`\(.conclusion // "pending")`, created `\(.createdAt)`"' \
+                2>/dev/null || true)"
+              if [ -z "$runs" ]; then
+                runs="_No runs yet._"
+              fi
+              reply "$(cat <<EOF
+          **Geneo status**
+
+          - Schedule workflow: **$state**
+          - Last runs:
+          $runs
+          EOF
+          )"
+              ;;
+            /run)
+              state="$(workflow_state)"
+              if [ "$state" != "active" ]; then
+                reply "Workflow is **$state**, so it cannot run. Comment \`/resume\` first."
+                exit 0
+              fi
+              gh workflow run geneo.yml --ref main
+              sleep 4
+              run_info="$(gh run list --workflow=geneo.yml --event workflow_dispatch --limit 1 \
+                --json databaseId,url,status \
+                --jq '.[0] | "run #\(.databaseId): \(.url) (status=\(.status))"' 2>/dev/null || true)"
+              reply "🚀 Started Geneo run: ${run_info:-check the Actions tab.}"
+              ;;
+            /pause)
+              gh workflow disable geneo.yml
+              reply "⏸️ Scheduled Geneo runs **paused**. Comment \`/resume\` to turn them back on."
+              ;;
+            /resume)
+              gh workflow enable geneo.yml
+              reply "▶️ Scheduled Geneo runs **enabled**."
+              ;;
+            *)
+              reply "Unknown command. Comment \`/help\` for the command list."
+              ;;
+          esac
