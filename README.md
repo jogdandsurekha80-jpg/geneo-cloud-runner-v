@@ -21,25 +21,31 @@ Plus **at least one** AI provider below.
 | **OpenRouter** | `OPENROUTER_API_KEY` | `nvidia/nemotron-3.5-super-vl:free`, `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | https://openrouter.ai/keys |
 | **Cerebras** | `CEREBRAS_API_KEY` | `qwen-3.8-27b` | https://cloud.cerebras.ai |
 | **Groq** (fast) | `GROQ_API_KEY` | `qwen/qwen3.8-27b` | https://console.groq.com/keys |
-| **Custom OpenAI-compatible** | `CUSTOM_AI_BASE_URL`, `CUSTOM_AI_MODELS`, optional `CUSTOM_AI_API_KEY` and `CUSTOM_AI_NAME` | Any vision models supported by that endpoint | Together, Fireworks, NVIDIA NIM, Hugging Face router, self-hosted vLLM, etc. |
+| **Custom OpenAI-compatible** | Secret: `CUSTOM_AI_API_KEY` (required for hosted endpoints like WireSeal). Variables: `CUSTOM_AI_BASE_URL`, `CUSTOM_AI_MODELS`, optional `CUSTOM_AI_NAME` | Any vision models supported by that endpoint | Together, Fireworks, NVIDIA NIM, Hugging Face router, self-hosted vLLM, etc. |
 
-`CUSTOM_AI_BASE_URL` may be either a base URL (e.g. `https://api.together.xyz/v1`) or a full `.../chat/completions` URL. `CUSTOM_AI_MODELS` is a comma-separated list.
+`CUSTOM_AI_BASE_URL` may be either a base URL (e.g. `https://api.together.xyz/v1`) or a full `.../chat/completions` URL. `CUSTOM_AI_MODELS` is a comma-separated list. `CUSTOM_AI_API_KEY` is read **only from repository Secrets**; putting it in Variables leaves it empty in the workflow and leaks it on a public repo.
 
 ### Example: WireSeal as a custom provider
 
 WireSeal is OpenAI-compatible at `https://api.wireseal.dev/v1`.
 
-Add the secret:
+Add this **repository secret** (Secrets tab, not Variables):
 
 - `CUSTOM_AI_API_KEY` = your WireSeal key (`wsl_live_...`, create one at https://wireseal.dev/keys)
 
-Add these repository variables (or secrets):
+Add these **repository variables**:
 
 - `CUSTOM_AI_NAME` = `wireseal`
 - `CUSTOM_AI_BASE_URL` = `https://api.wireseal.dev/v1`
 - `CUSTOM_AI_MODELS` = `wireseal/never-stop,wireseal/vision,google/gemini-helium`
 
 WireSeal's `wireseal/never-stop` model already fails over across its eligible upstream providers, and its vision routes accept image input. Append `:fast` or `:zdr` to a WireSeal model ID if desired (e.g. `wireseal/never-stop:fast`).
+
+**WireSeal combos:** `wireseal/combo/<slug>` works in `CUSTOM_AI_MODELS`. Built-in starter combos: `wireseal/combo/endless-flagship`, `wireseal/combo/endless-coding`, `wireseal/combo/subagent-swarm`, `wireseal/combo/strict-zdr`. Any other slug (for example `wireseal/combo/someone`) must first be saved as a custom combo in your WireSeal account (up to 10 combos, 8 steps each). An unknown combo returns `404 Unknown model or combo` and the runner skips it as a dead model while keeping the other entries.
+
+**Troubleshooting WireSeal 401s:**
+- `code: missing_api_key` — no `Authorization` header was sent, meaning `CUSTOM_AI_API_KEY` was empty. Re-check that it is saved as a **repository secret** with exactly that name and belongs to the same account as the models/combos.
+- `code: invalid_api_key` — the key is wrong, expired, or revoked; create a fresh key at https://wireseal.dev/keys.
 
 ## How Routing Works
 

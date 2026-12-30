@@ -2371,6 +2371,14 @@ def main() -> None:
         f"cross-provider recheck={'on' if AI_CROSS_PROVIDER_RECHECK else 'off'} | {', '.join(model_counts)}",
         flush=True,
     )
+    if CUSTOM_AI_NAME in VISION_PROVIDERS and not CUSTOM_AI_API_KEY:
+        print(
+            f"[ROUTER WARN] CUSTOM_AI_API_KEY is empty for provider '{CUSTOM_AI_NAME}'. Requests will be sent without "
+            "an Authorization header and hosted endpoints (e.g. WireSeal) will reject them with 401 missing_api_key. "
+            "Add CUSTOM_AI_API_KEY under Settings -> Secrets and variables -> Actions -> Secrets "
+            "(repository secret, not a Variable).",
+            flush=True,
+        )
     run_once = "--once" in sys.argv
     force = "--force" in sys.argv or os.environ.get("TEMP_RUN_NOW", "").strip() == "1"
     verify = "--verify" in sys.argv
