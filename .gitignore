@@ -4,3 +4,4 @@ debug_screenshots/
 dom_dumps/
 __pycache__/
 *.pyc
+answer_cache.json

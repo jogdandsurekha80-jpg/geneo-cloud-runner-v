@@ -8,24 +8,29 @@ on:
     # --- Mon-Sat 11:30 AM - 3:00 PM ---
     # 11:30 - 12:00: every 15 mins
     - cron: '30,45 11 * * 1-6'
+      timezone: Asia/Kolkata
     # 12:00 - 2:00 PM (peak): every 10 mins
     - cron: '*/10 12,13 * * 1-6'
+      timezone: Asia/Kolkata
     # 2:00 - 3:00 PM: every 10 mins
     - cron: '*/10 14 * * 1-6'
+      timezone: Asia/Kolkata
 
     # --- Saturday extra 6:00 - 7:00 PM ---
     # 6:00 - 6:30 PM: every 15 mins
     - cron: '0,15 18 * * 6'
+      timezone: Asia/Kolkata
     # 6:30 - 7:00 PM: every 10 mins
     - cron: '30,40,50 18 * * 6'
+      timezone: Asia/Kolkata
 
     # --- Sunday 1:00 - 2:00 PM ---
     # 1:00 - 1:30 PM: every 15 mins
     - cron: '0,15 13 * * 0'
+      timezone: Asia/Kolkata
     # 1:30 - 2:00 PM: every 10 mins
     - cron: '30,40,50 13 * * 0'
-
-  timezone: Asia/Kolkata
+      timezone: Asia/Kolkata
 
 concurrency:
   group: geneo-single-run
@@ -82,7 +87,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             EXTRA="--force --verify"
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python main.py --once $EXTRA
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python geneo_runner.py --once $EXTRA
 
       - name: Upload debug artifacts
         if: always()

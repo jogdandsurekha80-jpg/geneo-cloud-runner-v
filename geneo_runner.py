@@ -1,10 +1,12 @@
 import base64
 import json
 import os
+import queue
 import random
 import re
 import struct
 import sys
+import threading
 import zlib
 import time
 import urllib.parse
@@ -64,9 +66,10 @@ OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-0
 GITHUB_MODELS_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_MODELS_MODEL = os.environ.get("GITHUB_MODEL", "microsoft/phi-4-multimodal-instruct").strip()
 
-MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-3.5-flash-lite").strip()
-MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip()
-MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "").strip()
+# Verified model chain: gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-flash-latest
+MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-2.5-flash").strip()
+MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-2.5-flash-lite").strip()
+MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "gemini-flash-latest").strip()
 DEAD_MODELS: set[str] = set()
 DISCOVERED_PRIMARY: list[str] = []
 DISCOVERED_FAST: list[str] = []
@@ -79,17 +82,18 @@ DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-# Active solve windows (IST, minutes from midnight) — hard stop even if a run starts late
-WEEKDAY_WINDOW = (11 * 60 + 30, 15 * 60)  # Mon-Sat 11:30 - 15:00
-SAT_EXTRA_WINDOW = (18 * 60, 19 * 60)     # Sat 18:00 - 19:00
-SUN_WINDOW = (13 * 60, 14 * 60)           # Sun 13:00 - 14:00
+# Active solve window (IST, minutes from midnight) — Mon-Sat 11:00-14:00, zero checks after 2:00 PM
+WEEKDAY_WINDOW = (11 * 60, 14 * 60)        # Mon-Sat 11:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
 HARD_LIMIT_SEC = 870      # 14:30 -> force submit (< 15:00 total)
+MAX_DAILY_RUNS = int(os.environ.get("MAX_DAILY_RUNS", "55") or "55")  # free-tier minutes guard
 MIN_RECHECKS = max(2, int(os.environ.get("GENEO_MIN_RECHECKS", "2")))
 MAX_RECHECKS = max(MIN_RECHECKS, int(os.environ.get("GENEO_MAX_RECHECKS", "3")))
 SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90"))
+ANSWER_CACHE_PATH = os.path.abspath("./answer_cache.json")  # persistent per-question decision cache
+AUTO_CONFIRM_SEC = float(os.environ.get("GENEO_AUTO_CONFIRM_SEC", "3") or "3")  # --auto-confirm wait
 
 LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
 NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
@@ -292,11 +296,80 @@ def in_active_window() -> bool:
     mins = t.hour * 60 + t.minute
     if day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1]:
         return True
-    if day == 5 and SAT_EXTRA_WINDOW[0] <= mins < SAT_EXTRA_WINDOW[1]:
-        return True
-    if day == 6 and SUN_WINDOW[0] <= mins < SUN_WINDOW[1]:
-        return True
     return False
+
+
+def daily_runs_guard() -> bool:
+    """Free-tier minutes guard: skips the run when today's Actions run count is at/over MAX_DAILY_RUNS.
+    Only active when GITHUB_REPOSITORY + GITHUB_TOKEN are present (i.e. inside Actions)."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip()
+    if not repo or not token:
+        return True
+    try:
+        today = now_ist().strftime("%Y-%m-%d")
+        url = f"https://api.github.com/repos/{repo}/actions/runs?created>={today}T00:00:00Z&per_page=1"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "geneo-cloud-runner",
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        count = int(data.get("total_count", 0))
+    except Exception as e:
+        print(f"[GUARD WARN] Daily run count failed: {str(e)[:140]} — allowing run.", flush=True)
+        return True
+    if count >= MAX_DAILY_RUNS:
+        print(f"[GUARD] Minutes guard: {count} runs today >= {MAX_DAILY_RUNS} cap. Skipping.", flush=True)
+        return False
+    return True
+
+
+def load_answer_cache() -> dict:
+    """Persistent per-question decision cache (key = question signature) — saves Gemini minutes on re-runs."""
+    try:
+        with open(ANSWER_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_answer_cache(cache: dict) -> None:
+    try:
+        with open(ANSWER_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+_stdin_queue: "queue.Queue[str]" = queue.Queue()
+_stdin_reader_started = False
+
+
+def _stdin_reader() -> None:
+    for line in sys.stdin:
+        _stdin_queue.put(line)
+
+
+def supervised_input(prompt: str, auto_confirm: bool = False, timeout_s: float = AUTO_CONFIRM_SEC) -> str:
+    """Reads one terminal line. With --auto-confirm, waits timeout_s seconds then accepts the
+    default (empty string = Enter). A persistent reader thread keeps late keystrokes queued
+    for the next prompt instead of crashing the run."""
+    global _stdin_reader_started
+    if not _stdin_reader_started:
+        _stdin_reader_started = True
+        threading.Thread(target=_stdin_reader, daemon=True).start()
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    try:
+        return _stdin_queue.get(timeout=None if not auto_confirm else timeout_s).rstrip("\n").strip()
+    except queue.Empty:
+        print("(auto-confirmed)")
+        return ""
+    except Exception:
+        return ""
 
 
 def save_debug(page, name: str) -> None:
@@ -308,11 +381,12 @@ def save_debug(page, name: str) -> None:
 
 
 def dump_dom(page, stage: str) -> None:
-    """Captures visible interactive elements to dom_dumps/<stage>.json."""
+    """DOM harvester: dumps clickable elements (tag, classes, roles, aria-labels, innerText — sanitized,
+    max 30 KB) to dom_dumps/<stage>.json. Called on first question screen, end popup, and stuck screens."""
     try:
         data = page.evaluate("""() => {
             const items = [];
-            const els = document.querySelectorAll('button, a, input, textarea, [role="button"], [role="checkbox"], [class*="option"], [class*="card"], [class*="ans"]');
+            const els = document.querySelectorAll('button, a, input, textarea, select, [role="button"], [role="checkbox"], [role="radio"], [role="dialog"], [class*="option"], [class*="card"], [class*="ans"], [class*="modal"], [class*="popup"]');
             for (const el of els) {
                 const r = el.getBoundingClientRect();
                 if (r.width === 0 || r.height === 0) continue;
@@ -320,21 +394,27 @@ def dump_dom(page, stage: str) -> None:
                     tag: el.tagName.toLowerCase(),
                     type: el.getAttribute('type') || '',
                     role: el.getAttribute('role') || '',
+                    aria_label: el.getAttribute('aria-label') || '',
                     disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
-                    cls: (el.className || '').toString().slice(0, 120),
-                    text: (el.innerText || el.value || '').trim().slice(0, 120),
+                    cls: (el.className || '').toString().slice(0, 160),
+                    text: (el.innerText || el.value || '').trim().slice(0, 160),
                     x: Math.round(r.x),
                     y: Math.round(r.y),
                     w: Math.round(r.width),
                     h: Math.round(r.height)
                 });
-                if (items.length >= 120) break;
+                if (items.length >= 150) break;
             }
             return { url: location.href, title: document.title, vw: window.innerWidth, vh: window.innerHeight, elements: items };
         }""")
         out = os.path.join(DOM_DIR, f"{stage}.json")
+        blob = json.dumps(data, indent=2, ensure_ascii=False)
+        # Sanitize control chars and cap at 30 KB
+        blob = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", blob)
+        if len(blob) > 30720:
+            blob = blob[:30720] + "\n...TRUNCATED (30 KB cap)...\n}"
         with open(out, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write(blob)
     except Exception:
         pass
 
