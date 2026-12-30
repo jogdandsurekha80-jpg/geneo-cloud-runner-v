@@ -9,6 +9,7 @@ import sys
 import threading
 import zlib
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -49,28 +50,145 @@ load_dotenv_if_present()
 
 GENEO_USER = os.environ.get("GENEO_USER", "").strip()
 GENEO_PASS = os.environ.get("GENEO_PASS", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-# --- AI router: Gemini key pool + OpenAI-compatible fallback providers ---
-# GEMINI_KEYS = comma-separated pool (multiple Google accounts = multiple free tiers);
+
+def env_str(name: str, default: str = "") -> str:
+    """Reads an env var, treating empty/whitespace values as unset (workflow vars often pass '')."""
+    return (os.environ.get(name) or "").strip() or default
+
+
+def env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = env_str(name, "")
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(minimum, value)
+
+
+def env_bool(name: str, default: bool = True) -> bool:
+    raw = env_str(name, "")
+    if not raw:
+        return default
+    return raw.lower() in ("1", "true", "yes", "on", "y")
+
+
+def _split_csv(raw: str) -> list[str]:
+    return [item.strip() for item in (raw or "").split(",") if item.strip()]
+
+
+# --- AI router: multi-provider vision routing with fallback + cross-provider recheck ---
+# Provider priority can be changed with AI_PROVIDER_ORDER / AI_PROVIDER_ORDER_FAST, e.g.
+#   AI_PROVIDER_ORDER="openrouter,gemini,cerebras,groq,custom"
+# Every configured provider is always kept in the chain (unlisted ones are appended).
+
+# Gemini key pool: GEMINI_KEYS = comma-separated keys (multiple Google accounts = multiple free tiers);
 # falls back to the single GEMINI_API_KEY when unset.
-GEMINI_KEYS = [k.strip() for k in os.environ.get("GEMINI_KEYS", "").split(",") if k.strip()]
+GEMINI_API_KEY = env_str("GEMINI_API_KEY")
+GEMINI_KEYS = _split_csv(env_str("GEMINI_KEYS", ""))
 if not GEMINI_KEYS and GEMINI_API_KEY:
     GEMINI_KEYS = [GEMINI_API_KEY]
 GEMINI_KEY_INDEX = 0
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
-OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip()
-GITHUB_MODELS_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-GITHUB_MODELS_MODEL = os.environ.get("GITHUB_MODEL", "microsoft/phi-4-multimodal-instruct").strip()
-
-# Verified model chain (all free-tier): gemini-helium (smartest) -> gemini-4-hydrogen (smart fallback) -> gemini-3.5-flash-lite (fast)
+# Verified Gemini model chain (all free-tier): gemini-helium (smartest) -> gemini-4-hydrogen (smart fallback) -> gemini-3.5-flash-lite (fast)
 # For paid tiers, set GEMINI_MODEL_PRIMARY=gemini-4-carbon or gemini-4-neon.
-MODEL_PRIMARY = os.environ.get("GEMINI_MODEL_PRIMARY", "gemini-helium").strip()
-MODEL_FAST = os.environ.get("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip()
-MODEL_FALLBACK = os.environ.get("GEMINI_MODEL_FALLBACK", "gemini-4-hydrogen").strip()
+MODEL_PRIMARY = env_str("GEMINI_MODEL_PRIMARY", "gemini-helium")
+MODEL_FAST = env_str("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite")
+MODEL_FALLBACK = env_str("GEMINI_MODEL_FALLBACK", "gemini-4-hydrogen")
+
+# OpenRouter: multiple models tried in order (legacy OPENROUTER_MODEL still honored).
+OPENROUTER_API_KEY = env_str("OPENROUTER_API_KEY")
+OPENROUTER_MODELS = _split_csv(
+    env_str("OPENROUTER_MODELS", "")
+    or env_str("OPENROUTER_MODEL", "")
+    or "nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+)
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# Cerebras (free trial): qwen-3.8-27b supports text + base64 PNG/JPEG.
+CEREBRAS_API_KEY = env_str("CEREBRAS_API_KEY")
+CEREBRAS_MODELS = _split_csv(env_str("CEREBRAS_MODELS", "") or "qwen-3.8-27b")
+CEREBRAS_BASE_URL = "https://api.cerebras.ai/v1/chat/completions"
+
+# Groq: qwen/qwen3.8-27b is the current vision model (legacy GROQ_MODEL still honored).
+GROQ_API_KEY = env_str("GROQ_API_KEY")
+GROQ_MODELS = _split_csv(
+    env_str("GROQ_MODELS", "")
+    or env_str("GROQ_MODEL", "")
+    or "qwen/qwen3.8-27b"
+)
+GROQ_BASE_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Generic OpenAI-compatible provider (Together, Fireworks, NVIDIA NIM, Hugging Face router, local vLLM, ...).
+# Configure CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if the endpoint needs auth).
+_custom_name_raw = re.sub(r"[^a-z0-9_-]+", "-", env_str("CUSTOM_AI_NAME", "custom").lower()).strip("-") or "custom"
+if _custom_name_raw in {"gemini", "openrouter", "cerebras", "groq"}:
+    _custom_name_raw = f"{_custom_name_raw}-custom"
+CUSTOM_AI_NAME = _custom_name_raw
+CUSTOM_AI_API_KEY = env_str("CUSTOM_AI_API_KEY")
+CUSTOM_AI_BASE_URL = env_str("CUSTOM_AI_BASE_URL")
+CUSTOM_AI_MODELS = _split_csv(env_str("CUSTOM_AI_MODELS", "") or env_str("CUSTOM_AI_MODEL", ""))
+
+
+def _normalize_openai_url(base_url: str) -> str:
+    """Accepts either a full .../chat/completions URL or a base like https://host/v1."""
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    path = urllib.parse.urlsplit(url).path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return url
+    if path.endswith("/openai") or re.search(r"/v\d+(?:beta)?$", path):
+        return url + "/chat/completions"
+    return url + "/v1/chat/completions"
+
+
+VISION_PROVIDERS: dict[str, dict] = {}
+if GEMINI_KEYS:
+    VISION_PROVIDERS["gemini"] = {"kind": "gemini", "models": [MODEL_PRIMARY, MODEL_FALLBACK, MODEL_FAST]}
+if OPENROUTER_API_KEY and OPENROUTER_MODELS:
+    VISION_PROVIDERS["openrouter"] = {
+        "kind": "openai",
+        "api_key": OPENROUTER_API_KEY,
+        "base_url": OPENROUTER_BASE_URL,
+        "models": OPENROUTER_MODELS,
+    }
+if CEREBRAS_API_KEY and CEREBRAS_MODELS:
+    VISION_PROVIDERS["cerebras"] = {
+        "kind": "openai",
+        "api_key": CEREBRAS_API_KEY,
+        "base_url": CEREBRAS_BASE_URL,
+        "models": CEREBRAS_MODELS,
+    }
+if GROQ_API_KEY and GROQ_MODELS:
+    VISION_PROVIDERS["groq"] = {
+        "kind": "openai",
+        "api_key": GROQ_API_KEY,
+        "base_url": GROQ_BASE_URL,
+        "models": GROQ_MODELS,
+    }
+_custom_base_url = _normalize_openai_url(CUSTOM_AI_BASE_URL)
+if _custom_base_url and CUSTOM_AI_MODELS:
+    VISION_PROVIDERS[CUSTOM_AI_NAME] = {
+        "kind": "openai",
+        "api_key": CUSTOM_AI_API_KEY,
+        "base_url": _custom_base_url,
+        "models": CUSTOM_AI_MODELS,
+    }
+
+_DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom"
+_DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom"
+AI_PROVIDER_ORDER = _split_csv(env_str("AI_PROVIDER_ORDER", _DEFAULT_PROVIDER_ORDER).lower())
+AI_PROVIDER_ORDER_FAST = _split_csv(env_str("AI_PROVIDER_ORDER_FAST", _DEFAULT_PROVIDER_ORDER_FAST).lower())
+AI_CROSS_PROVIDER_RECHECK = env_bool("AI_CROSS_PROVIDER_RECHECK", True)
+AI_REQUEST_TIMEOUT = env_int("AI_REQUEST_TIMEOUT", 90, minimum=10)
+AI_PROVIDER_COOLDOWN_SEC = env_int("AI_PROVIDER_COOLDOWN_SEC", 120, minimum=0)
+AI_MODEL_COOLDOWN_SEC = env_int("AI_MODEL_COOLDOWN_SEC", 120, minimum=0)
+
+DISABLED_PROVIDERS: dict[str, str] = {}
+PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+DEAD_PROVIDER_MODELS: set[str] = set()
 DEAD_MODELS: set[str] = set()
 DISCOVERED_PRIMARY: list[str] = []
 DISCOVERED_FAST: list[str] = []
@@ -105,7 +223,6 @@ def validate_secrets() -> None:
         name for name, val in [
             ("GENEO_USER", GENEO_USER),
             ("GENEO_PASS", GENEO_PASS),
-            ("GEMINI_API_KEY", GEMINI_API_KEY),
         ] if not val
     ]
     if missing:
@@ -113,6 +230,92 @@ def validate_secrets() -> None:
             f"Missing required GitHub Secrets / .env vars: {', '.join(missing)}. "
             "Add them in .env locally or Settings -> Secrets and variables -> Actions."
         )
+    if not VISION_PROVIDERS:
+        raise RuntimeError(
+            "No AI provider configured. Add at least one provider: GEMINI_API_KEY (or GEMINI_KEYS), "
+            "OPENROUTER_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, or CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS "
+            "(+ CUSTOM_AI_API_KEY if required). Set them in .env locally or Settings -> Secrets and variables -> Actions."
+        )
+
+
+def _provider_sequence(prefer_fast: bool = False) -> list[str]:
+    """Configured providers in priority order; unlisted configured providers are appended as extra fallbacks."""
+    raw_order = AI_PROVIDER_ORDER_FAST if prefer_fast else AI_PROVIDER_ORDER
+    result: list[str] = []
+    for token in raw_order:
+        name = CUSTOM_AI_NAME if token == "custom" else token
+        if name in VISION_PROVIDERS and name not in result:
+            result.append(name)
+    for name in VISION_PROVIDERS:
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _provider_from_label(label: str) -> str:
+    """Maps a router model label ('provider:model' or bare Gemini model) back to its provider name."""
+    if not label:
+        return ""
+    if ":" in label:
+        return label.split(":", 1)[0]
+    return "gemini"
+
+
+def _model_key(provider: str, model: str) -> str:
+    return f"{provider}:{model}"
+
+
+def _disable_provider(provider: str, reason: str) -> None:
+    if provider not in DISABLED_PROVIDERS:
+        DISABLED_PROVIDERS[provider] = reason
+        print(f"[ROUTER] Disabled provider {provider} for this run: {reason[:160]}", flush=True)
+
+
+def _mark_provider_down(provider: str, seconds: int, reason: str = "") -> None:
+    if seconds <= 0:
+        return
+    until = time.time() + seconds
+    if until > PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0):
+        PROVIDER_COOLDOWN_UNTIL[provider] = until
+    print(
+        f"[ROUTER] Cooling down provider {provider} for {seconds}s"
+        + (f": {reason[:140]}" if reason else ""),
+        flush=True,
+    )
+
+
+def _is_provider_ready(provider: str) -> bool:
+    if provider in DISABLED_PROVIDERS:
+        return False
+    return time.time() >= PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+
+
+def _mark_model_dead(provider: str, model: str) -> None:
+    DEAD_PROVIDER_MODELS.add(_model_key(provider, model))
+    if provider == "gemini":
+        DEAD_MODELS.add(model)
+
+
+def _mark_model_cooldown(provider: str, model: str, seconds: int, reason: str = "") -> None:
+    if seconds <= 0:
+        return
+    key = _model_key(provider, model)
+    until = time.time() + seconds
+    if until > MODEL_COOLDOWN_UNTIL.get(key, 0.0):
+        MODEL_COOLDOWN_UNTIL[key] = until
+    print(
+        f"[ROUTER] Cooling down {key} for {seconds}s"
+        + (f": {reason[:120]}" if reason else ""),
+        flush=True,
+    )
+
+
+def _is_model_ready(provider: str, model: str) -> bool:
+    if _model_key(provider, model) in DEAD_PROVIDER_MODELS:
+        return False
+    if provider == "gemini" and model in DEAD_MODELS:
+        return False
+    return time.time() >= MODEL_COOLDOWN_UNTIL.get(_model_key(provider, model), 0.0)
 
 
 client = None
@@ -151,9 +354,31 @@ EXCLUDED_MODEL_TOKENS = (
 
 
 def parse_json_object(raw_text: str) -> tuple[dict | None, str]:
-    """Parses JSON and unwraps single-element list responses like [{"status": "ok"}]."""
-    raw = re.sub(r"^```json\s*|\s*```$", "", (raw_text or "").strip())
-    parsed = json.loads(raw)
+    """Parses JSON, unwraps single-element lists like [{"status": "ok"}], and tolerates code fences/prose."""
+    text = (raw_text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = None
+        decoder = json.JSONDecoder()
+        idx = 0
+        while True:
+            start = raw.find("{", idx)
+            if start == -1:
+                break
+            try:
+                candidate, end = decoder.raw_decode(raw[start:])
+            except Exception:
+                idx = start + 1
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+                raw = raw[start:start + end]
+                break
+            idx = start + 1
+        if parsed is None:
+            raise
     if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
         parsed = parsed[0]
     if isinstance(parsed, dict):
@@ -542,6 +767,23 @@ def make_tiny_png(width: int = 32, height: int = 32) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
+VERIFY_SMOKE_PROMPT = 'Verification smoke test. Return ONLY a single JSON object (not an array): {"status": "ok"}'
+
+
+def _is_gemini_auth_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(t in low for t in (
+        "401", "403", "api_key_invalid", "api key not valid", "invalid api key",
+        "permission_denied", "unauthenticated",
+    ))
+
+
+def _clear_gemini_dead_models() -> None:
+    DEAD_MODELS.clear()
+    for key in [k for k in DEAD_PROVIDER_MODELS if k.startswith("gemini:")]:
+        DEAD_PROVIDER_MODELS.discard(key)
+
+
 def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bool, str, bool]:
     """Returns (ok, info_or_err, is_404)."""
     t0 = time.time()
@@ -550,7 +792,7 @@ def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bo
             model=model_name,
             contents=[
                 types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
-                'Verification smoke test. Return ONLY a single JSON object (not an array): {"status": "ok"}',
+                VERIFY_SMOKE_PROMPT,
             ],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -561,10 +803,10 @@ def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bo
         parsed, raw = parse_json_object(resp.text or "")
         if parsed is not None:
             compact = json.dumps(parsed, separators=(",", ":"))
-            return True, f"model={model_name}, latency={ms}ms, resp={compact[:80]}", False
-        return False, f"{model_name}: non-dict JSON {raw[:80]}", False
+            return True, f"provider=gemini, model={model_name}, latency={ms}ms, resp={compact[:80]}", False
+        return False, f"gemini:{model_name}: non-dict JSON {raw[:80]}", False
     except Exception as e:
-        err = f"{model_name}: {str(e)[:220]}"
+        err = f"gemini:{model_name}: {str(e)[:220]}"
         is_404 = ("404" in err) or ("NOT_FOUND" in err) or ("not found" in err.lower()) or ("no longer available" in err.lower())
         return False, err, is_404
 
@@ -572,6 +814,10 @@ def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bo
 def verify_gemini_api() -> tuple[bool, str]:
     """Tests configured model first (fast path), then falls back to ListModels auto-discovery."""
     global VERIFIED_PRIMARY, VERIFIED_FAST, client
+    if not GEMINI_KEYS:
+        return False, "no Gemini key configured"
+    if not _is_provider_ready("gemini"):
+        return False, DISABLED_PROVIDERS.get("gemini", "gemini cooling down")
     png_bytes = make_tiny_png()
     last_err = "no models configured"
 
@@ -581,7 +827,7 @@ def verify_gemini_api() -> tuple[bool, str]:
         if api_ver == "v1beta":
             try:
                 client = get_client(api_version="v1beta")
-                DEAD_MODELS.clear()
+                _clear_gemini_dead_models()
                 ensure_models_discovered(force_refresh=True)
             except Exception as e:
                 last_err = f"v1beta init failed: {str(e)[:160]}"
@@ -594,7 +840,7 @@ def verify_gemini_api() -> tuple[bool, str]:
         for include_disc in (False, True):
             candidates = get_candidate_models(prefer_fast=False, include_discovered=include_disc)
             for model_name in candidates:
-                if model_name in tried or len(tried) >= 5:
+                if model_name in tried or len(tried) >= 5 or not _is_model_ready("gemini", model_name):
                     continue
                 tried.add(model_name)
                 ok, info, is_404 = _smoke_test_model(api_client, model_name, png_bytes)
@@ -604,8 +850,11 @@ def verify_gemini_api() -> tuple[bool, str]:
 
                 last_err = info
                 print(f"[VERIFY WARN] {info}", flush=True)
+                if _is_gemini_auth_error(info):
+                    _disable_provider("gemini", info)
+                    return False, info
                 if is_404:
-                    DEAD_MODELS.add(model_name)
+                    _mark_model_dead("gemini", model_name)
                 else:
                     saw_non_404 = True
 
@@ -614,6 +863,66 @@ def verify_gemini_api() -> tuple[bool, str]:
             break
 
     return False, last_err
+
+
+def verify_openai_provider(provider: str, png_bytes: bytes, max_models: int = 3) -> tuple[bool, str]:
+    """Smoke-tests up to max_models for one OpenAI-compatible provider; first valid JSON answer passes."""
+    spec = VISION_PROVIDERS.get(provider)
+    if not spec or spec.get("kind") != "openai":
+        return False, "not configured"
+    last_err = "no models configured"
+    tried = 0
+    for model in spec["models"]:
+        if tried >= max_models:
+            break
+        if not _is_model_ready(provider, model):
+            continue
+        tried += 1
+        t0 = time.time()
+        try:
+            parsed = _openai_vision_call(
+                spec["base_url"], spec["api_key"], model, VERIFY_SMOKE_PROMPT, png_bytes,
+                temperature=0.0, timeout=min(AI_REQUEST_TIMEOUT, 60),
+            )
+        except Exception as e:
+            last_err = f"{provider}:{model}: {str(e)[:220]}"
+            print(f"[VERIFY WARN] {last_err}", flush=True)
+            _handle_provider_error(provider, model, e)
+            if not _is_provider_ready(provider):
+                break
+            continue
+        ms = int((time.time() - t0) * 1000)
+        if parsed is not None:
+            compact = json.dumps(parsed, separators=(",", ":"))
+            return True, f"provider={provider}, model={model}, latency={ms}ms, resp={compact[:80]}"
+        last_err = f"{provider}:{model}: non-dict JSON response"
+        print(f"[VERIFY WARN] {last_err}", flush=True)
+        _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, "verification invalid JSON")
+    return False, last_err
+
+
+def verify_ai_providers() -> tuple[bool, str]:
+    """Smoke-tests every configured AI provider; verification passes if at least one works."""
+    png_bytes = make_tiny_png()
+    configured = _provider_sequence(prefer_fast=False)
+    parts: list[str] = []
+    working = 0
+    for provider in configured:
+        if not _is_provider_ready(provider):
+            reason = DISABLED_PROVIDERS.get(provider, "cooling down")
+            parts.append(f"{provider}=SKIP({reason[:80]})")
+            continue
+        if provider == "gemini":
+            ok, info = verify_gemini_api()
+        else:
+            ok, info = verify_openai_provider(provider, png_bytes)
+        if ok:
+            working += 1
+            parts.append(f"{provider}=PASS ({info})")
+        else:
+            parts.append(f"{provider}=FAIL ({info[:160]})")
+    summary = f"working={working}/{len(configured)} | " + " ; ".join(parts) if configured else "no AI providers configured"
+    return working > 0, summary
 
 
 def dismiss_login_modals(page) -> bool:
@@ -938,8 +1247,25 @@ def _canonical_answer_key(parsed: dict, ui_type: str = "") -> tuple:
     return tuple(re.sub(r"\s+", " ", str(a).strip().lower()) for a in raw_answers if str(a).strip())
 
 
-def _openai_vision_call(base_url: str, api_key: str, model: str, prompt: str, png_bytes: bytes, temperature: float = 0.0) -> dict | None:
-    """OpenAI-compatible chat-completions vision call (Groq / OpenRouter / GitHub Models)."""
+class AIProviderError(Exception):
+    """HTTP/response error from an OpenAI-compatible provider (status/body kept for routing decisions)."""
+
+    def __init__(self, message: str, status: int | None = None, body: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+def _openai_vision_call(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    png_bytes: bytes,
+    temperature: float = 0.0,
+    timeout: float | None = None,
+) -> dict | None:
+    """OpenAI-compatible chat-completions vision call (OpenRouter / Cerebras / Groq / custom provider)."""
     b64 = base64.b64encode(png_bytes).decode("ascii")
     payload = {
         "model": model,
@@ -952,56 +1278,151 @@ def _openai_vision_call(base_url: str, api_key: str, model: str, prompt: str, pn
             ],
         }],
     }
-    req = urllib.request.Request(
-        base_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-    )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    text = data["choices"][0]["message"]["content"]
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(base_url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout if timeout is not None else AI_REQUEST_TIMEOUT) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            pass
+        detail = body.strip() or str(e)
+        raise AIProviderError(f"HTTP {e.code}: {detail[:300]}", status=e.code, body=body) from e
+
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise AIProviderError(f"invalid JSON response: {raw[:200]}") from e
+    if not isinstance(data, dict):
+        raise AIProviderError(f"unexpected response: {raw[:200]}")
+    choices = data.get("choices") or []
+    if not choices:
+        err = data.get("error")
+        err_msg = ""
+        if isinstance(err, dict):
+            err_msg = str(err.get("message") or err)
+        elif err:
+            err_msg = str(err)
+        raise AIProviderError(f"no choices in response: {err_msg[:240]}" if err_msg else "no choices in response")
+    msg = choices[0].get("message") or {}
+    text = msg.get("content")
     if isinstance(text, list):  # some providers return content parts
-        text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
-    parsed, _ = parse_json_object(text)
+        text = "".join(
+            str(p.get("text") or p.get("content") or "") if isinstance(p, dict) else str(p)
+            for p in text
+        )
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed, _ = parse_json_object(text)
+    except Exception:
+        return None
     return parsed
 
 
-def _provider_vision_fallback(prompt: str, png_bytes: bytes, temperature: float = 0.0) -> tuple[dict | None, str]:
-    """Last-resort chain when every Gemini model/key is exhausted: Groq -> OpenRouter -> GitHub Models."""
-    chain = []
-    if GROQ_API_KEY:
-        chain.append(("groq", "https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL))
-    if OPENROUTER_API_KEY:
-        chain.append(("openrouter", "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_API_KEY, OPENROUTER_MODEL))
-    if GITHUB_MODELS_TOKEN:
-        chain.append(("github-models", "https://models.inference.ai.github.com/openai/v1/chat/completions", GITHUB_MODELS_TOKEN, GITHUB_MODELS_MODEL))
-    for name, url, key, model in chain:
+def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
+    """Classifies a provider failure and updates provider/model health so the router moves on quickly."""
+    if not isinstance(err, AIProviderError):
+        # Network timeout / connection reset / DNS failure -> provider temporarily unavailable.
+        _mark_provider_down(provider, AI_PROVIDER_COOLDOWN_SEC, str(err))
+        return
+    status = err.status
+    body_l = (err.body or "").lower()
+
+    auth_markers = (
+        "invalid api key", "incorrect api key", "invalid_api_key", "unauthorized",
+        "authentication", "permission_denied", "api key not valid",
+    )
+    model_markers = (
+        "model_not_found", "model not found", "does not exist", "no endpoints found",
+        "not a valid model", "unknown model", "invalid model", "no such model", "not found",
+    )
+    billing_markers = (
+        "insufficient credit", "insufficient_quota", "insufficient balance",
+        "out of credits", "payment required", "billing",
+    )
+    rate_markers = (
+        "rate limit", "rate_limit", "quota", "too many requests",
+        "resource_exhausted", "exceeded", "limit reached",
+    )
+
+    if status in (401, 403) or any(t in body_l for t in auth_markers):
+        _disable_provider(provider, str(err))
+        return
+    if status == 402 or any(t in body_l for t in billing_markers):
+        _disable_provider(provider, f"billing/quota: {str(err)[:130]}")
+        return
+    if status == 404 or any(t in body_l for t in model_markers):
+        _mark_model_dead(provider, model)
+        print(f"[ROUTER] Model unavailable/retired: {provider}:{model} ({str(err)[:120]})", flush=True)
+        return
+    if status == 429 or any(t in body_l for t in rate_markers):
+        if "per-day" in body_l or "per day" in body_l or "daily" in body_l:
+            _disable_provider(provider, f"daily quota/limit: {str(err)[:130]}")
+        else:
+            _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, f"rate limited: {str(err)[:110]}")
+        return
+    if status in (400, 422) or status == 413:
+        if any(t in body_l for t in ("image", "vision", "multimodal", "modality", "unsupported", "content type")):
+            _mark_model_dead(provider, model)
+            print(f"[ROUTER] Model cannot handle vision/payload: {provider}:{model} ({str(err)[:120]})", flush=True)
+        else:
+            _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, f"bad request: {str(err)[:110]}")
+        return
+    if status is not None and status >= 500:
+        _mark_provider_down(provider, AI_PROVIDER_COOLDOWN_SEC, str(err))
+        return
+    # Unknown HTTP error: cool provider down briefly instead of hammering it.
+    _mark_provider_down(provider, AI_PROVIDER_COOLDOWN_SEC, str(err))
+
+
+def _openai_provider_vision_call(provider: str, prompt: str, png_bytes: bytes, temperature: float = 0.0) -> tuple[dict | None, str]:
+    spec = VISION_PROVIDERS.get(provider)
+    if not spec or spec.get("kind") != "openai" or not _is_provider_ready(provider):
+        return None, ""
+    for model in spec["models"]:
+        if not _is_model_ready(provider, model):
+            continue
         try:
-            parsed = _openai_vision_call(url, key, model, prompt, png_bytes, temperature)
-            if parsed is not None and parsed.get("answers"):
-                print(f"[ROUTER] Fallback provider answered: {name}/{model}", flush=True)
-                return parsed, f"{name}:{model}"
-            print(f"[ROUTER WARN] {name}: no answers in response", flush=True)
+            parsed = _openai_vision_call(spec["base_url"], spec["api_key"], model, prompt, png_bytes, temperature)
         except Exception as e:
-            print(f"[ROUTER WARN] {name} failed: {str(e)[:160]}", flush=True)
-    return None, "fallback"
+            print(f"[ROUTER WARN] {provider}:{model} failed: {str(e)[:200]}", flush=True)
+            _handle_provider_error(provider, model, e)
+            if not _is_provider_ready(provider):
+                return None, ""
+            continue
+        if parsed is not None and parsed.get("answers"):
+            print(f"[ROUTER] {provider}:{model} answered", flush=True)
+            return parsed, f"{provider}:{model}"
+        print(f"[ROUTER WARN] {provider}:{model} returned no usable answers", flush=True)
+        _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, "empty/unparseable answer")
+    return None, ""
 
 
-def _call_vision_once(
-    screenshot_bytes: bytes,
+def _gemini_vision_call(
     prompt: str,
+    screenshot_bytes: bytes,
     prefer_fast: bool = False,
     temperature: float = 0.0,
 ) -> tuple[dict | None, str]:
     global VERIFIED_PRIMARY, VERIFIED_FAST, client
+    if not GEMINI_KEYS or not _is_provider_ready("gemini"):
+        return None, ""
 
+    provider_overloaded = False
+    last_err = ""
     for pass_idx, api_ver in enumerate(("default", "v1beta")):
         if pass_idx == 1 and API_VERSION_USED == "v1beta":
             break
         if api_ver == "v1beta":
             try:
                 client = get_client(api_version="v1beta")
-                DEAD_MODELS.clear()
+                _clear_gemini_dead_models()
                 ensure_models_discovered(force_refresh=True)
             except Exception as e:
                 print(f"[WARN] v1beta fallback init failed: {str(e)[:160]}", flush=True)
@@ -1013,7 +1434,7 @@ def _call_vision_once(
         for include_disc in (False, True):
             models_to_try = get_candidate_models(prefer_fast=prefer_fast, include_discovered=include_disc)
             for model_name in models_to_try:
-                if model_name in tried or len(tried) >= 5:
+                if model_name in tried or len(tried) >= 5 or not _is_model_ready("gemini", model_name):
                     continue
                 tried.add(model_name)
                 for attempt in range(3):
@@ -1035,26 +1456,93 @@ def _call_vision_once(
                                 VERIFIED_FAST = model_name
                             elif not prefer_fast and not VERIFIED_PRIMARY:
                                 VERIFIED_PRIMARY = model_name
+                            print(f"[ROUTER] gemini:{model_name} answered", flush=True)
                             return parsed, model_name
+                        print(f"[ROUTER WARN] gemini:{model_name} returned no usable answers", flush=True)
+                        _mark_model_cooldown("gemini", model_name, AI_MODEL_COOLDOWN_SEC, "empty/unparseable answer")
                         break
                     except Exception as e:
                         err_str = str(e)
+                        last_err = err_str
                         print(f"[WARN] {model_name} attempt {attempt + 1} failed: {err_str[:160]}", flush=True)
+                        if _is_gemini_auth_error(err_str):
+                            _disable_provider("gemini", err_str[:180])
+                            return None, ""
                         if "404" in err_str or "NOT_FOUND" in err_str or "not found" in err_str.lower() or "no longer available" in err_str.lower():
-                            DEAD_MODELS.add(model_name)
+                            _mark_model_dead("gemini", model_name)
                             break
                         saw_non_404 = True
-                        if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "500", "INTERNAL", "overloaded")):
-                            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        is_rate_limit = ("429" in err_str) or ("RESOURCE_EXHAUSTED" in err_str) or ("quota" in err_str.lower())
+                        is_overload = any(tok in err_str for tok in ("503", "UNAVAILABLE", "500", "INTERNAL", "overloaded"))
+                        if is_rate_limit or is_overload:
+                            if is_rate_limit:
                                 rotate_gemini_key()
-                                api_client = get_client()
-                            time.sleep(1.5 * (attempt + 1))
+                                if API_VERSION_USED == "v1beta":
+                                    client = get_client(api_version="v1beta")
+                                    api_client = client
+                                else:
+                                    api_client = get_client()
+                            if is_overload:
+                                provider_overloaded = True
+                            if attempt == 2:
+                                if is_rate_limit and len(GEMINI_KEYS) == 1:
+                                    provider_overloaded = True
+                                _mark_model_cooldown("gemini", model_name, AI_MODEL_COOLDOWN_SEC, err_str[:110])
+                            else:
+                                time.sleep(1.5 * (attempt + 1))
                             continue
                         break
         if saw_non_404:
             break
 
-    return _provider_vision_fallback(prompt, screenshot_bytes, temperature=temperature)
+    if provider_overloaded:
+        _mark_provider_down("gemini", AI_PROVIDER_COOLDOWN_SEC, last_err)
+    return None, ""
+
+
+def _provider_vision_attempt(
+    provider: str,
+    prompt: str,
+    png_bytes: bytes,
+    prefer_fast: bool = False,
+    temperature: float = 0.0,
+) -> tuple[dict | None, str]:
+    spec = VISION_PROVIDERS.get(provider)
+    if not spec or not _is_provider_ready(provider):
+        return None, ""
+    if spec.get("kind") == "gemini":
+        return _gemini_vision_call(prompt, png_bytes, prefer_fast=prefer_fast, temperature=temperature)
+    return _openai_provider_vision_call(provider, prompt, png_bytes, temperature=temperature)
+
+
+def _call_vision_once(
+    screenshot_bytes: bytes,
+    prompt: str,
+    prefer_fast: bool = False,
+    temperature: float = 0.0,
+    exclude_providers: set[str] | None = None,
+) -> tuple[dict | None, str]:
+    """Routes one vision call across all configured providers; excluded providers are only retried if alternatives fail."""
+    excluded = {p for p in (exclude_providers or set()) if p}
+    order = _provider_sequence(prefer_fast)
+    for provider in order:
+        if provider in excluded:
+            continue
+        parsed, label = _provider_vision_attempt(
+            provider, prompt, screenshot_bytes, prefer_fast=prefer_fast, temperature=temperature,
+        )
+        if parsed is not None and parsed.get("answers"):
+            return parsed, label
+    if excluded:
+        for provider in order:
+            if provider not in excluded:
+                continue
+            parsed, label = _provider_vision_attempt(
+                provider, prompt, screenshot_bytes, prefer_fast=prefer_fast, temperature=temperature,
+            )
+            if parsed is not None and parsed.get("answers"):
+                return parsed, label
+    return None, ""
 
 
 def solve_current_screen(
@@ -1088,8 +1576,21 @@ def solve_current_screen(
         res1["_verify_meta"] = {"checks": 1, "status": "rush_high_conf", "confidence": conf1}
         return res1, mod1
 
-    # Pass 2: Independent blind verification (different prompt framing, slight temp diversity)
-    res2, mod2 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=prefer_fast, temperature=0.15)
+    # Pass 2: Independent blind verification (different prompt framing, slight temp diversity).
+    # Cross-provider recheck: prefer a different AI provider than Pass 1; _call_vision_once retries the
+    # Pass 1 provider automatically if every alternative provider fails/is unavailable.
+    exclude_for_pass2: set[str] = set()
+    if AI_CROSS_PROVIDER_RECHECK:
+        provider1 = _provider_from_label(mod1)
+        if provider1:
+            exclude_for_pass2 = {provider1}
+    res2, mod2 = _call_vision_once(
+        screenshot_bytes,
+        RECHECK_PROMPT_2,
+        prefer_fast=prefer_fast,
+        temperature=0.15,
+        exclude_providers=exclude_for_pass2,
+    )
     if res2 is None:
         res1["_verify_meta"] = {"checks": 1, "status": "pass2_unavailable", "confidence": conf1}
         return res1, mod1
@@ -1847,11 +2348,22 @@ def run_cycle(page, supervised: bool = False, verify: bool = False) -> dict:
 
 def main() -> None:
     validate_secrets()
+    normal_order = _provider_sequence(prefer_fast=False)
+    fast_order = _provider_sequence(prefer_fast=True)
+    model_counts = []
+    if GEMINI_KEYS:
+        model_counts.append(f"gemini_keys={len(GEMINI_KEYS)}")
+    if "openrouter" in VISION_PROVIDERS:
+        model_counts.append(f"openrouter_models={len(OPENROUTER_MODELS)}")
+    if "cerebras" in VISION_PROVIDERS:
+        model_counts.append(f"cerebras_models={len(CEREBRAS_MODELS)}")
+    if "groq" in VISION_PROVIDERS:
+        model_counts.append(f"groq_models={len(GROQ_MODELS)}")
+    if CUSTOM_AI_NAME in VISION_PROVIDERS:
+        model_counts.append(f"{CUSTOM_AI_NAME}_models={len(CUSTOM_AI_MODELS)}")
     print(
-        f"[ROUTER] Gemini key pool: {len(GEMINI_KEYS)} | fallbacks: "
-        f"groq={'on' if GROQ_API_KEY else 'off'} "
-        f"openrouter={'on' if OPENROUTER_API_KEY else 'off'} "
-        f"github-models={'on' if GITHUB_MODELS_TOKEN else 'off'}",
+        f"[ROUTER] Providers: {' -> '.join(normal_order) or 'none'} | fast: {' -> '.join(fast_order) or 'none'} | "
+        f"cross-provider recheck={'on' if AI_CROSS_PROVIDER_RECHECK else 'off'} | {', '.join(model_counts)}",
         flush=True,
     )
     run_once = "--once" in sys.argv
@@ -1859,12 +2371,12 @@ def main() -> None:
     verify = "--verify" in sys.argv
     supervised = "--supervised" in sys.argv
 
-    gemini_ok = True
-    gemini_info = "skipped"
+    ai_ok = True
+    ai_info = "skipped"
     if verify:
         print(f"[VERIFY] Running live verification at {now_ist().strftime('%Y-%m-%d %H:%M:%S IST')}...", flush=True)
-        gemini_ok, gemini_info = verify_gemini_api()
-        print(f"[VERIFY] 1/3 Gemini API Vision: {'PASS' if gemini_ok else 'FAIL'} ({gemini_info})", flush=True)
+        ai_ok, ai_info = verify_ai_providers()
+        print(f"[VERIFY] 1/3 AI API Vision: {'PASS' if ai_ok else 'FAIL'} ({ai_info})", flush=True)
 
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
@@ -1898,7 +2410,7 @@ def main() -> None:
                         dash_status = status.get("dashboard_status", "unknown") if status else "unknown"
                         print(f"[VERIFY] 2/3 Geneo Login & Cookie Modal: {'PASS' if login_ok else 'FAIL'}", flush=True)
                         print(f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})", flush=True)
-                        if not (gemini_ok and login_ok):
+                        if not (ai_ok and login_ok):
                             exit_code = 1
                     elif status and not status.get("login_ok"):
                         exit_code = 1

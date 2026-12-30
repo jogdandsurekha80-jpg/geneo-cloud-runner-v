@@ -1,0 +1,72 @@
+# Geneo Cloud Runner
+
+Automates Geneo assessments with a **multi-provider AI vision router**. Any one or more AI providers can be configured; if one is rate-limited, overloaded, or has an invalid key, the runner automatically falls back to the others.
+
+## Required GitHub Secrets
+
+Add these in **Settings -> Secrets and variables -> Actions**:
+
+| Secret | Purpose |
+|---|---|
+| `GENEO_USER` | Geneo login user ID |
+| `GENEO_PASS` | Geneo login password |
+
+Plus **at least one** AI provider below.
+
+## Supported AI Providers
+
+| Provider | Secret(s) to add | Default models (free tier) | Get a key |
+|---|---|---|---|
+| **Gemini** (primary, smartest) | `GEMINI_API_KEY`, or `GEMINI_KEYS` with comma-separated keys for a multi-account pool | `gemini-helium`, fallback `gemini-4-hydrogen`, fast `gemini-3.5-flash-lite` | https://aistudio.google.com/apikey |
+| **OpenRouter** | `OPENROUTER_API_KEY` | `nvidia/nemotron-3.5-super-vl:free`, `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | https://openrouter.ai/keys |
+| **Cerebras** | `CEREBRAS_API_KEY` | `qwen-3.8-27b` | https://cloud.cerebras.ai |
+| **Groq** (fast) | `GROQ_API_KEY` | `qwen/qwen3.8-27b` | https://console.groq.com/keys |
+| **Custom OpenAI-compatible** | `CUSTOM_AI_BASE_URL`, `CUSTOM_AI_MODELS`, optional `CUSTOM_AI_API_KEY` and `CUSTOM_AI_NAME` | Any vision models supported by that endpoint | Together, Fireworks, NVIDIA NIM, Hugging Face router, self-hosted vLLM, etc. |
+
+`CUSTOM_AI_BASE_URL` may be either a base URL (e.g. `https://api.together.xyz/v1`) or a full `.../chat/completions` URL. `CUSTOM_AI_MODELS` is a comma-separated list.
+
+## How Routing Works
+
+- **Normal order:** `gemini -> openrouter -> cerebras -> groq -> custom`
+- **Fast/rush order:** `groq -> gemini -> cerebras -> openrouter -> custom`
+- **Fallback + health tracking:**
+  - Invalid key / auth error: provider disabled for the current run.
+  - Missing/retired model (404) or vision-unsupported model: model marked dead for the run.
+  - Rate limit / bad JSON: model cooled down, then other models/providers are tried.
+  - 5xx / timeout: provider cooled down briefly.
+  - Daily quota / billing error: provider disabled for the current run.
+- **Cross-provider recheck (on by default):** Pass 2 of every question is answered by a *different* provider than Pass 1 when one is available, then Pass 3 audits any disagreement. If every alternative fails, it retries the Pass 1 provider instead of giving up.
+
+## Optional Repository Variables
+
+Set these under **Settings -> Secrets and variables -> Actions -> Variables** (empty = built-in default):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_PROVIDER_ORDER` | `gemini,openrouter,cerebras,groq,custom` | Provider priority for normal passes |
+| `AI_PROVIDER_ORDER_FAST` | `groq,gemini,cerebras,openrouter,custom` | Provider priority after the fast/rush cutoff |
+| `AI_CROSS_PROVIDER_RECHECK` | `true` | Set `false` to disable cross-provider Pass 2 |
+| `GEMINI_MODEL_PRIMARY` | `gemini-helium` | Gemini primary model (e.g. `gemini-4-carbon` on a paid tier) |
+| `GEMINI_MODEL_FALLBACK` | `gemini-4-hydrogen` | Gemini smart fallback |
+| `GEMINI_MODEL_FAST` | `gemini-3.5-flash-lite` | Gemini fast/rush model |
+| `OPENROUTER_MODELS` | 3 free vision models (see table) | Comma-separated OpenRouter models |
+| `CEREBRAS_MODELS` | `qwen-3.8-27b` | Comma-separated Cerebras models |
+| `GROQ_MODELS` | `qwen/qwen3.8-27b` | Comma-separated Groq models |
+| `CUSTOM_AI_NAME` | `custom` | Label for the custom provider in logs |
+| `AI_REQUEST_TIMEOUT` | `90` | Per-request timeout in seconds |
+| `AI_PROVIDER_COOLDOWN_SEC` | `120` | Provider cooldown after 5xx/network errors |
+| `AI_MODEL_COOLDOWN_SEC` | `120` | Model cooldown after 429/bad responses |
+
+Every configured provider stays in the chain even if it is not listed in `AI_PROVIDER_ORDER`; unlisted providers are appended as extra fallbacks.
+
+## Verification
+
+Manually run the workflow from **Actions -> Geneo Cloud Runner -> Run workflow**. It runs with `--force --verify`, smoke-tests **all** configured AI providers, and passes if **at least one** works (it also checks Geneo login and dashboard access).
+
+Locally:
+
+```bash
+python geneo_runner.py --once --force --verify
+```
+
+Never commit API keys. Keep them in GitHub Actions secrets or a local `.env` file (git-ignored).
