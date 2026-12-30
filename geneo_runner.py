@@ -1325,6 +1325,14 @@ def _openai_vision_call(
     return parsed
 
 
+def _extract_retry_after_seconds(body: str) -> int:
+    """Reads a server-provided retry_after (seconds) from an error body, e.g. WireSeal's JSON field."""
+    m = re.search(r'"retry_after"\s*:\s*(\d{1,4})', body or "")
+    if not m:
+        m = re.search(r'retry after\s+(\d{1,4})\s*s', body or "", re.I)
+    return int(m.group(1)) if m else 0
+
+
 def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
     """Classifies a provider failure and updates provider/model health so the router moves on quickly."""
     if not isinstance(err, AIProviderError):
@@ -1333,6 +1341,7 @@ def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
         return
     status = err.status
     body_l = (err.body or "").lower()
+    retry_after = _extract_retry_after_seconds(err.body or "")
 
     auth_markers = (
         "invalid api key", "incorrect api key", "invalid_api_key", "unauthorized",
@@ -1341,6 +1350,7 @@ def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
     model_markers = (
         "model_not_found", "model not found", "does not exist", "no endpoints found",
         "not a valid model", "unknown model", "invalid model", "no such model", "not found",
+        "combo_not_found", "combo not found",
     )
     billing_markers = (
         "insufficient credit", "insufficient_quota", "insufficient balance",
@@ -1369,18 +1379,26 @@ def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
     if status == 429 or any(t in body_l for t in rate_markers):
         if "per-day" in body_l or "per day" in body_l or "daily" in body_l:
             _disable_provider(provider, f"daily quota/limit: {str(err)[:130]}")
+        elif "all_provider_routes_rate_limited" in body_l or "all connected routes" in body_l:
+            secs = min(retry_after, AI_PROVIDER_COOLDOWN_SEC) if retry_after else AI_PROVIDER_COOLDOWN_SEC
+            _mark_provider_down(provider, secs, f"all routes rate-limited: {str(err)[:110]}")
         else:
-            _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, f"rate limited: {str(err)[:110]}")
+            secs = min(retry_after, AI_MODEL_COOLDOWN_SEC) if retry_after else AI_MODEL_COOLDOWN_SEC
+            _mark_model_cooldown(provider, model, secs, f"rate limited: {str(err)[:110]}")
         return
     if status in (400, 422) or status == 413:
-        if any(t in body_l for t in ("image", "vision", "multimodal", "modality", "unsupported", "content type")):
+        if "zdr_route_unavailable" in body_l or "zdr_online_conflict" in body_l:
+            _mark_model_dead(provider, model)
+            print(f"[ROUTER] Model route unavailable (ZDR/combo config): {provider}:{model} ({str(err)[:120]})", flush=True)
+        elif any(t in body_l for t in ("image", "vision", "multimodal", "modality", "unsupported", "content type")):
             _mark_model_dead(provider, model)
             print(f"[ROUTER] Model cannot handle vision/payload: {provider}:{model} ({str(err)[:120]})", flush=True)
         else:
             _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, f"bad request: {str(err)[:110]}")
         return
     if status is not None and status >= 500:
-        _mark_provider_down(provider, AI_PROVIDER_COOLDOWN_SEC, str(err))
+        secs = min(retry_after, AI_PROVIDER_COOLDOWN_SEC) if retry_after else AI_PROVIDER_COOLDOWN_SEC
+        _mark_provider_down(provider, secs, str(err))
         return
     # Unknown HTTP error: cool provider down briefly instead of hammering it.
     _mark_provider_down(provider, AI_PROVIDER_COOLDOWN_SEC, str(err))

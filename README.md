@@ -41,11 +41,19 @@ Add these **repository variables**:
 
 WireSeal's `wireseal/never-stop` model already fails over across its eligible upstream providers, and its vision routes accept image input. Append `:fast` or `:zdr` to a WireSeal model ID if desired (e.g. `wireseal/never-stop:fast`).
 
-**WireSeal combos:** `wireseal/combo/<slug>` works in `CUSTOM_AI_MODELS`. Built-in starter combos: `wireseal/combo/endless-flagship`, `wireseal/combo/endless-coding`, `wireseal/combo/subagent-swarm`, `wireseal/combo/strict-zdr`. Any other slug (for example `wireseal/combo/someone`) must first be saved as a custom combo in your WireSeal account (up to 10 combos, 8 steps each). An unknown combo returns `404 Unknown model or combo` and the runner skips it as a dead model while keeping the other entries.
+**WireSeal combos:** `wireseal/combo/<slug>` in `CUSTOM_AI_MODELS` resolves against combos saved in **your** WireSeal account (up to 10 combos, 8 steps each). WireSeal documents starter presets named `endless-flagship`, `endless-coding`, `subagent-swarm`, and `strict-zdr`, but they must exist as saved combos for the account or the gateway returns `404 combo_not_found`. A combo such as `wireseal/combo/someone` works only after it is created in your account and its steps can actually run: a ZDR-only combo returns `422 zdr_route_unavailable` when its required ZDR providers (for example `vaaya` and `munito`) are not connected. The runner marks such models dead for the run and moves on to the other entries, so put known-good models first, e.g.:
 
-**Troubleshooting WireSeal 401s:**
-- `code: missing_api_key` — no `Authorization` header was sent, meaning `CUSTOM_AI_API_KEY` was empty. Re-check that it is saved as a **repository secret** with exactly that name and belongs to the same account as the models/combos.
-- `code: invalid_api_key` — the key is wrong, expired, or revoked; create a fresh key at https://wireseal.dev/keys.
+```text
+CUSTOM_AI_MODELS = wireseal/never-stop,wireseal/flagship,wireseal/vision,wireseal/combo/someone
+```
+
+WireSeal's free pools can also return `429` with `retry_after` (for example when Kilo Gateway is cooling down); the runner honors that short cooldown and retries. For reliable exam solving, configure at least one additional independent provider (Gemini, Groq, OpenRouter, or Cerebras) as a fallback.
+
+**Troubleshooting WireSeal errors:**
+- `401 missing_api_key` — no `Authorization` header was sent, meaning `CUSTOM_AI_API_KEY` was empty. Re-check that it is saved as a **repository secret** with exactly that name and belongs to the same account as the models/combos.
+- `401 invalid_api_key` — the key is wrong, expired, or revoked; create a fresh key at https://wireseal.dev/keys.
+- `404 combo_not_found` — that `wireseal/combo/<slug>` is not saved in your WireSeal account.
+- `422 zdr_route_unavailable` — the combo requires ZDR routes that are not connected. Edit the combo to disable ZDR-only or use connected models, or connect the required providers (e.g. Vaaya, Munito) at https://wireseal.dev/keys.
 
 ## How Routing Works
 
