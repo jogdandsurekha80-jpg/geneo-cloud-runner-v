@@ -105,9 +105,26 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 
 Every configured provider stays in the chain even if it is not listed in `AI_PROVIDER_ORDER`; unlisted providers are appended as extra fallbacks.
 
+## Unattended / Scheduled Runs
+
+The workflow runs automatically using the cron schedule in `.github/workflows/geneo.yml` (all times **IST**, via `timezone: Asia/Kolkata`):
+
+- **Mon-Sat 11:30-15:00 IST** — every 10-15 minutes
+- **Sat 18:00-19:00 IST** — every 10-15 minutes
+- **Sun 13:00-14:00 IST** — every 10-15 minutes
+
+Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
+
+Keep these points in mind for hands-off operation:
+
+- Scheduled workflows only run from the repository's **default branch** (`main`) and require Actions to stay enabled for the repository.
+- In a **public repository**, GitHub automatically disables scheduled workflows after **60 days without repository activity**. Make a commit (or re-enable the workflow from the Actions tab) before then, or add an external keepalive trigger.
+- Every scheduled run needs at least one working **vision-capable** AI provider in repository Secrets/Variables. A provider that returns HTTP 200 but ignores the screenshot does **not** count: verification now sends a 4-quadrant color test image and requires `top_left=red` and `bottom_right=yellow`, so text-only models fail the smoke test.
+- Repository secrets persist across runs; never store API keys in Variables on a public repo.
+
 ## Verification
 
-Manually run the workflow from **Actions -> Geneo Cloud Runner -> Run workflow**. It runs with `--force --verify`, smoke-tests **all** configured AI providers, and passes if **at least one** works (it also checks Geneo login and dashboard access).
+Manually run the workflow from **Actions -> Geneo Cloud Runner -> Run workflow**. It runs with `--force --verify`, smoke-tests **all** configured AI providers with the color-quadrant vision check, and passes if **at least one** works (it also checks Geneo login and dashboard access). Scheduled runs do not pass `--force` or `--verify`.
 
 Locally:
 

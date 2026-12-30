@@ -219,8 +219,12 @@ DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-# Active solve window (IST, minutes from midnight) — Mon-Sat 11:00-14:00, zero checks after 2:00 PM
-WEEKDAY_WINDOW = (11 * 60, 14 * 60)        # Mon-Sat 11:00 - 14:00
+# Active solve windows (IST, minutes from midnight) — keep in sync with the cron schedule in
+# .github/workflows/geneo.yml. The grace period lets runs that GitHub scheduled slightly late still execute.
+SCHEDULE_DELAY_GRACE_MIN = 15
+WEEKDAY_WINDOW = (11 * 60 + 30, 15 * 60)          # Mon-Sat 11:30 - 15:00
+SATURDAY_EVENING_WINDOW = (18 * 60, 19 * 60)      # Sat 18:00 - 19:00
+SUNDAY_WINDOW = (13 * 60, 14 * 60)                # Sun 13:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
@@ -541,11 +545,16 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
-def in_active_window() -> bool:
-    t = now_ist()
+def in_active_window(now: datetime | None = None) -> bool:
+    t = now or now_ist()
     day = t.weekday()  # Mon=0 ... Sat=5, Sun=6
     mins = t.hour * 60 + t.minute
-    if day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1]:
+    grace = SCHEDULE_DELAY_GRACE_MIN
+    if day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1] + grace:
+        return True
+    if day == 5 and SATURDAY_EVENING_WINDOW[0] <= mins < SATURDAY_EVENING_WINDOW[1] + grace:
+        return True
+    if day == 6 and SUNDAY_WINDOW[0] <= mins < SUNDAY_WINDOW[1] + grace:
         return True
     return False
 
@@ -786,7 +795,35 @@ def make_tiny_png(width: int = 32, height: int = 32) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
-VERIFY_SMOKE_PROMPT = 'Verification smoke test. Return ONLY a single JSON object (not an array): {"status": "ok"}'
+def make_verify_png(width: int = 64, height: int = 64) -> bytes:
+    """4-quadrant color test image (TL red, TR green, BL blue, BR yellow) to prove real vision support."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    half_w, half_h = width // 2, height // 2
+    top = b"\xff\x1e\x1e" * half_w + b"\x1e\xb4\x3c" * (width - half_w)
+    bottom = b"\x1e\x50\xdc" * half_w + b"\xf0\xd2\x1e" * (width - half_w)
+    rows = [b"\x00" + (top if y < half_h else bottom) for y in range(height)]
+    idat = zlib.compress(b"".join(rows))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+VERIFY_SMOKE_PROMPT = (
+    'Verification smoke test. Look at the attached image (four colored quadrants). Return ONLY a single JSON object '
+    '(not an array): {"status": "ok", "top_left": "<color>", "bottom_right": "<color>"}'
+)
+
+
+def _verify_response_ok(parsed: object) -> bool:
+    """Requires correct visual answers, so text-only models that ignore the screenshot cannot pass verification."""
+    if not isinstance(parsed, dict):
+        return False
+    if str(parsed.get("status", "")).strip().lower() != "ok":
+        return False
+    top_left = str(parsed.get("top_left", "")).strip().lower()
+    bottom_right = str(parsed.get("bottom_right", "")).strip().lower()
+    return top_left == "red" and bottom_right == "yellow"
 
 
 def _is_gemini_auth_error(text: str) -> bool:
@@ -820,10 +857,10 @@ def _smoke_test_model(api_client, model_name: str, png_bytes: bytes) -> tuple[bo
         )
         ms = int((time.time() - t0) * 1000)
         parsed, raw = parse_json_object(resp.text or "")
-        if parsed is not None:
+        if _verify_response_ok(parsed):
             compact = json.dumps(parsed, separators=(",", ":"))
             return True, f"provider=gemini, model={model_name}, latency={ms}ms, resp={compact[:80]}", False
-        return False, f"gemini:{model_name}: non-dict JSON {raw[:80]}", False
+        return False, f"gemini:{model_name}: vision verification failed (wrong JSON or cannot read image colors): {raw[:100]}", False
     except Exception as e:
         err = f"gemini:{model_name}: {str(e)[:220]}"
         is_404 = ("404" in err) or ("NOT_FOUND" in err) or ("not found" in err.lower()) or ("no longer available" in err.lower())
@@ -837,7 +874,7 @@ def verify_gemini_api() -> tuple[bool, str]:
         return False, "no Gemini key configured"
     if not _is_provider_ready("gemini"):
         return False, DISABLED_PROVIDERS.get("gemini", "gemini cooling down")
-    png_bytes = make_tiny_png()
+    png_bytes = make_verify_png()
     last_err = "no models configured"
 
     for pass_idx, api_ver in enumerate(("default", "v1beta")):
@@ -911,18 +948,21 @@ def verify_openai_provider(provider: str, png_bytes: bytes, max_models: int = 3)
                 break
             continue
         ms = int((time.time() - t0) * 1000)
-        if parsed is not None:
+        if _verify_response_ok(parsed):
             compact = json.dumps(parsed, separators=(",", ":"))
             return True, f"provider={provider}, model={model}, latency={ms}ms, resp={compact[:80]}"
-        last_err = f"{provider}:{model}: non-dict JSON response"
+        last_err = (
+            f"{provider}:{model}: vision verification failed (wrong JSON or cannot read image colors): "
+            f"{json.dumps(parsed, separators=(',', ':'))[:100] if parsed is not None else 'no JSON'}"
+        )
         print(f"[VERIFY WARN] {last_err}", flush=True)
-        _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, "verification invalid JSON")
+        _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, "verification failed")
     return False, last_err
 
 
 def verify_ai_providers() -> tuple[bool, str]:
     """Smoke-tests every configured AI provider; verification passes if at least one works."""
-    png_bytes = make_tiny_png()
+    png_bytes = make_verify_png()
     configured = _provider_sequence(prefer_fast=False)
     parts: list[str] = []
     working = 0
