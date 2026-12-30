@@ -25,6 +25,22 @@ Plus **at least one** AI provider below.
 
 `CUSTOM_AI_BASE_URL` may be either a base URL (e.g. `https://api.together.xyz/v1`) or a full `.../chat/completions` URL. `CUSTOM_AI_MODELS` is a comma-separated list.
 
+### Example: WireSeal as a custom provider
+
+WireSeal is OpenAI-compatible at `https://api.wireseal.dev/v1`.
+
+Add the secret:
+
+- `CUSTOM_AI_API_KEY` = your WireSeal key (`wsl_live_...`, create one at https://wireseal.dev/keys)
+
+Add these repository variables (or secrets):
+
+- `CUSTOM_AI_NAME` = `wireseal`
+- `CUSTOM_AI_BASE_URL` = `https://api.wireseal.dev/v1`
+- `CUSTOM_AI_MODELS` = `wireseal/never-stop,wireseal/vision,google/gemini-helium`
+
+WireSeal's `wireseal/never-stop` model already fails over across its eligible upstream providers, and its vision routes accept image input. Append `:fast` or `:zdr` to a WireSeal model ID if desired (e.g. `wireseal/never-stop:fast`).
+
 ## How Routing Works
 
 - **Normal order:** `gemini -> openrouter -> cerebras -> groq -> custom`

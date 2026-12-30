@@ -1352,6 +1352,11 @@ def _handle_provider_error(provider: str, model: str, err: Exception) -> None:
     )
 
     if status in (401, 403) or any(t in body_l for t in auth_markers):
+        scope_markers = ("model_not_allowed", "model not allowed", "not allowed to use", "model allowlist", "allowlist")
+        if status == 403 and any(t in body_l for t in scope_markers) and not any(t in body_l for t in auth_markers):
+            _mark_model_dead(provider, model)
+            print(f"[ROUTER] Model blocked by key scope/allowlist: {provider}:{model} ({str(err)[:120]})", flush=True)
+            return
         _disable_provider(provider, str(err))
         return
     if status == 402 or any(t in body_l for t in billing_markers):

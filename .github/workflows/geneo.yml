@@ -83,7 +83,7 @@ jobs:
           CUSTOM_AI_API_KEY: ${{ secrets.CUSTOM_AI_API_KEY }}
           CUSTOM_AI_BASE_URL: ${{ vars.CUSTOM_AI_BASE_URL || secrets.CUSTOM_AI_BASE_URL }}
           CUSTOM_AI_MODELS: ${{ vars.CUSTOM_AI_MODELS || secrets.CUSTOM_AI_MODELS }}
-          CUSTOM_AI_NAME: ${{ vars.CUSTOM_AI_NAME }}
+          CUSTOM_AI_NAME: ${{ vars.CUSTOM_AI_NAME || secrets.CUSTOM_AI_NAME }}
           # Optional routing/model overrides (Settings -> Variables; empty = built-in defaults)
           GEMINI_MODEL_PRIMARY: ${{ vars.GEMINI_MODEL_PRIMARY }}
           GEMINI_MODEL_FAST: ${{ vars.GEMINI_MODEL_FAST }}
