@@ -3,6 +3,10 @@ name: Geneo Cloud Runner
 on:
   workflow_dispatch:
   schedule:
+    # TEMP scheduler test (fires every 5 minutes; exits immediately outside the IST active window).
+    # Remove after a schedule-triggered run is observed.
+    - cron: '*/5 * * * *'
+
     # Plain UTC crontab (IST = UTC+5:30, no DST) so GitHub's scheduler never depends on the newer
     # per-schedule `timezone:` feature. Comments show the IST times the runner's in_active_window() expects.
 
