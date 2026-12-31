@@ -79,14 +79,14 @@ Add these **repository variables**:
 
 - `CUSTOM_AI_NAME` = `wireseal`
 - `CUSTOM_AI_BASE_URL` = `https://api.wireseal.dev/v1`
-- `CUSTOM_AI_MODELS` = `wireseal/never-stop,wireseal/vision,google/gemini-helium`
+- `CUSTOM_AI_MODELS` = `wireseal/never-stop,google/gemini-helium`
 
 WireSeal's `wireseal/never-stop` model already fails over across its eligible upstream providers, and its vision routes accept image input. Append `:fast` or `:zdr` to a WireSeal model ID if desired (e.g. `wireseal/never-stop:fast`).
 
 **WireSeal combos:** `wireseal/combo/<slug>` in `CUSTOM_AI_MODELS` resolves against combos saved in **your** WireSeal account (up to 10 combos, 8 steps each). WireSeal documents starter presets named `endless-flagship`, `endless-coding`, `subagent-swarm`, and `strict-zdr`, but they must exist as saved combos for the account or the gateway returns `404 combo_not_found`. A combo such as `wireseal/combo/someone` works only after it is created in your account and its steps can actually run: a ZDR-only combo returns `422 zdr_route_unavailable` when its required ZDR providers (for example `vaaya` and `munito`) are not connected. The runner marks such models dead for the run and moves on to the other entries, so put known-good models first, e.g.:
 
 ```text
-CUSTOM_AI_MODELS = wireseal/vision,wireseal/never-stop,wireseal/flagship,wireseal/combo/someone
+CUSTOM_AI_MODELS = wireseal/never-stop,wireseal/flagship,wireseal/combo/someone
 ```
 
 WireSeal's free pools can also return `429` with `retry_after` (for example when Kilo Gateway is cooling down); the runner honors that short cooldown and retries. For reliable exam solving, configure at least one additional independent provider (Gemini, Groq, OpenRouter, or Cerebras) as a fallback.
