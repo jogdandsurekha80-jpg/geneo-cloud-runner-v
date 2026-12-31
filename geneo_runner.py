@@ -75,6 +75,15 @@ def env_bool(name: str, default: bool = True) -> bool:
     return raw.lower() in ("1", "true", "yes", "on", "y")
 
 
+def env_float(name: str, default: float) -> float:
+    """Reads a float env var, falling back to default on empty or malformed values."""
+    raw = env_str(name, "")
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
 def _split_csv(raw: str) -> list[str]:
     return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
@@ -348,17 +357,17 @@ RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
 # run for up to 60 minutes, so max-effort solving needs far more than the old 15-minute cap.
 HARD_LIMIT_MIN = env_int("GENEO_EXAM_BUDGET_MIN", 50, minimum=5)
 HARD_LIMIT_SEC = HARD_LIMIT_MIN * 60
-MAX_DAILY_RUNS = int(os.environ.get("MAX_DAILY_RUNS", "55") or "55")  # free-tier minutes guard
+MAX_DAILY_RUNS = env_int("MAX_DAILY_RUNS", 55, minimum=1)  # free-tier minutes guard
 # Max-effort mode (default ON): never take the rush/downgrade shortcuts. Every question gets the full
 # multi-pass verification with the strongest models, and non-unanimous checks get a 4th tie-breaker pass.
 MAX_EFFORT = env_bool("GENEO_MAX_EFFORT", True)
-_env_min_rechecks = int(os.environ.get("GENEO_MIN_RECHECKS", "2") or "2")
-_env_max_rechecks = int(os.environ.get("GENEO_MAX_RECHECKS", "3") or "3")
+_env_min_rechecks = env_int("GENEO_MIN_RECHECKS", 2)
+_env_max_rechecks = env_int("GENEO_MAX_RECHECKS", 3)
 MIN_RECHECKS = max(3 if MAX_EFFORT else 2, _env_min_rechecks)
 MAX_RECHECKS = max(MIN_RECHECKS, 4 if MAX_EFFORT else 0, _env_max_rechecks)
-SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90") or "0.90")
+SURE_CONFIDENCE = env_float("GENEO_SURE_CONFIDENCE", 0.90)
 ANSWER_CACHE_PATH = os.path.abspath("./answer_cache.json")  # persistent per-question decision cache
-AUTO_CONFIRM_SEC = float(os.environ.get("GENEO_AUTO_CONFIRM_SEC", "3") or "3")  # --auto-confirm wait
+AUTO_CONFIRM_SEC = env_float("GENEO_AUTO_CONFIRM_SEC", 3.0)  # --auto-confirm wait
 DEBUG_PREFIX = ""   # optional filename prefix kept for legacy/single-account callers
 DEBUG_SUBDIR = ""   # per-account debug folder (e.g. "acc_01_student") while solving a multi-account batch
 
@@ -3066,9 +3075,17 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
     if supervised:
         ans = input("[SUPERVISED] End dialog detected. Submit now? [Y/n]: ").strip().lower()
         ensure_fullscreen_modal_cleared(page)
-        if ans == "n":
-            print("[SUPERVISED] Submit skipped by user.", flush=True)
-            return True
+        if ans in ("n", "no"):
+            print("[SUPERVISED] Submit skipped by user — returning to the test.", flush=True)
+            # Dismiss the dialog so the solve loop can continue answering.
+            no_btn = page.locator("button[data-id='delete_no_button']")
+            try:
+                if _any_visible(no_btn):
+                    no_btn.click(timeout=4000)
+                    page.wait_for_timeout(800)
+            except Exception:
+                pass
+            return False
 
     # Geneo FA multi-subject end dialog: click the green END TEST confirm button (data-id="delete_yes_button").
     # The page header also has an 'End Test' button, so target the dialog button's data-id explicitly,
@@ -3183,25 +3200,52 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
             q_label = before_sig.split("|")[0] or f"Step {answered + 1}"
             print(f"[{q_label} | {used_model} | {mm:02d}:{ss:02d} | retry click #{stuck_streak}] {qtype} -> {answers}", flush=True)
         else:
-            # IMPORTANT: full_page=False prevents CDP viewport resizing from breaking Fullscreen Proctoring!
-            png = page.screenshot(full_page=False)
             if answered == 0:
                 save_debug(page, "02_first_question")
                 dump_dom(page, "02_first_question")
-
-            result, used_model = solve_current_screen(png, use_primary=use_primary, fast_mode=fast_mode, ui_type=ui_type)
+            # Text-only questions go to DeepSeek first; images or a DeepSeek need_vision fall back to Gemini Vision.
+            ds_result = None
+            if DEEPSEEK_API_KEY:
+                qtext, has_image = extract_question_text_and_has_image(page)
+                if has_image:
+                    print(f"  {ROUTER_VISION_FALLBACK_MSG}", flush=True)
+                if not has_image and qtext.strip():
+                    ds_result = solve_with_deepseek(qtext, ui_type or "")
+            if ds_result is not None and not ds_result.get("need_vision"):
+                ds_result["_verify_meta"] = {"checks": 1, "status": "deepseek_text", "confidence": ds_result.get("confidence", 0.0)}
+                result = ds_result
+                used_model = "deepseek"
+            else:
+                if ds_result is not None and ds_result.get("need_vision"):
+                    print("[ROUTER] DeepSeek needs the image -> Gemini Vision for this question.", flush=True)
+                # IMPORTANT: full_page=False prevents CDP viewport resizing from breaking Fullscreen Proctoring!
+                png = page.screenshot(full_page=False)
+                result, used_model = solve_current_screen(png, use_primary=use_primary, fast_mode=fast_mode, ui_type=ui_type)
             qtype = ui_type or result.get("type", "mcq_single")
             vmeta = result.get("_verify_meta") or {"checks": 1, "status": "1pass", "confidence": 0.0}
             raw_answers = result.get("answers") or []
             raw_texts = result.get("answer_texts") or []
 
-            # Deduplicate answers so MCQ Multiple never clicks the same checkbox twice
+            # Deduplicate answers so MCQ Multiple never clicks the same checkbox twice.
+            # normalize_option_token falls back to ('1','A') for any answer it cannot parse, so
+            # distinct text-style answers ("Option A" vs "Option D") would collapse into one key and
+            # the second answer would be silently dropped; use the raw text as the key for those.
             answers, answer_texts = [], []
             seen_toks = set()
             for i, a in enumerate(raw_answers):
-                if not str(a).strip():
+                raw_str = str(a).strip()
+                if not raw_str:
                     continue
-                tok = normalize_option_token(a)[0] if qtype in ("mcq_single", "mcq_multi") else str(a).strip()
+                if qtype in ("mcq_single", "mcq_multi"):
+                    u = raw_str.upper()
+                    # Check if this is genuinely parseable (not the fallback case)
+                    if u in NUM_TO_LETTER or u[:1] in LETTER_TO_NUM or bool(re.search(r"[1-5]", u)):
+                        tok = normalize_option_token(raw_str)[0]
+                    else:
+                        # Unparseable: use raw text as key so distinct answers are not collapsed
+                        tok = u
+                else:
+                    tok = raw_str
                 if tok not in seen_toks:
                     seen_toks.add(tok)
                     answers.append(str(a))
@@ -3259,6 +3303,14 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                 ensure_fullscreen_modal_cleared(page)
                 continue
             if cmd.lower() == "s":
+                # 's' = Skip: advance past this question without selecting anything.
+                # Click Skip Question (if present) or Next/Save&Next to move on, then continue.
+                click_first_visible([
+                    page.get_by_text(re.compile(r"^skip\s+question$", re.I)),
+                    page.get_by_role("button", name=re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+                    page.get_by_text(re.compile(r"^(next|save\s*&\s*next|finish)$", re.I)),
+                ], use_last=False, require_enabled=False)
+                page.wait_for_timeout(1200)
                 continue
             if cmd:
                 answers = [x.strip() for x in cmd.split(",") if x.strip()]
@@ -3649,7 +3701,7 @@ def run_cycle(
         return {
             "login_ok": True,
             "dashboard_status": f"ai unavailable (no blind answers): {ai_unavailable_reason}",
-            "subjects_done": 0,
+            "subjects_done": subjects_done,
             "answered": total_answered,
         }
 

@@ -169,13 +169,11 @@ Every configured provider stays in the chain even if it is not listed in `AI_PRO
 
 The workflow runs automatically using plain **UTC** cron entries in `.github/workflows/geneo.yml` (IST = UTC+5:30):
 
-- **Mon-Sat 11:30-15:00 IST** (06:00-09:30 UTC) — every 10-15 minutes
-- **Sat 18:00-19:00 IST** (12:30-13:30 UTC) — every 10-15 minutes
-- **Sun 13:00-14:00 IST** (07:30-08:30 UTC) — every 10-15 minutes
+- **Mon-Sat 11:00-14:00 IST** (05:30-08:30 UTC) — 11:00 and 11:15, then every 5 minutes from 11:30 to 13:00, then every 10 minutes from 13:10 to 13:50
 
-Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those IST windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
+Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches that IST window and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes. Scheduled runs also stop starting once today's Actions run count reaches `MAX_DAILY_RUNS` (default 55).
 
-> **GitHub cron reliability:** on a brand-new repository GitHub can delay or defer `schedule` ticks by hours while its scheduler warms up (check with `GET /repos/{owner}/{repo}/actions/workflows/geneo.yml/runs?event=schedule`). Until schedule runs appear reliably, trigger runs with **Actions -> Geneo Cloud Runner -> Run workflow** or the mobile `/run` command, or point an external cron service (e.g. cron-job.org) at the GitHub `workflow_dispatch` API for this workflow during the IST windows. Public repositories have free standard-runner minutes, so extra dispatch runs are not billed.
+> **GitHub cron reliability:** on a brand-new repository GitHub can delay or defer `schedule` ticks by hours while its scheduler warms up (check with `GET /repos/{owner}/{repo}/actions/workflows/geneo.yml/runs?event=schedule`). Until schedule runs appear reliably, trigger runs with **Actions -> Geneo Cloud Runner -> Run workflow** or the mobile `/run` command, or point an external cron service (e.g. cron-job.org) at the GitHub `workflow_dispatch` API for this workflow during the IST window. Public repositories have free standard-runner minutes, so extra dispatch runs are not billed.
 
 Each triggered run works through the accounts in `GENEO_ACCOUNTS` up to `GENEO_MAX_ACCOUNTS` (default 5), in order. Each account can spend up to `GENEO_EXAM_BUDGET_MIN` (default 50) minutes on its assessment, so the workflow job timeout is **300 minutes**; the runner moves to the next account as soon as an assessment is submitted. If you set `GENEO_MAX_ACCOUNTS` much higher than about 5 or raise the budget, raise `timeout-minutes` in `.github/workflows/geneo.yml` (GitHub's maximum is 360). Runs are serialized by the `geneo-single-run` concurrency group. Debug screenshots for every account are uploaded as the `debug-artifacts` artifact (`acct01_*.png`, `acct02_*.png`, ...).
 
