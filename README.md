@@ -20,7 +20,7 @@ When `GENEO_ACCOUNTS` contains several accounts, every run processes them **one 
 
 1. Clear browser cookies/storage from any previous account so the next login starts clean.
 2. Log in with the account's Geneo ID and password.
-3. Check the dashboard and solve its active assessment (if any).
+3. Open the **Assess** tab (`/student-homework-dash`) — `/home` defaults to the Learn tab, so tests would otherwise be missed — and solve its active assessment(s) if any (`In Progress` / `Pending` cards).
 4. Save that account's debug screenshots/DOM under `debug_screenshots/` and `dom_dumps/` with an account prefix (`acct01_*.png`, `acct02_*.png`, ...), uploaded in the `debug-artifacts` artifact.
 5. Move on to the next account. A login failure or error on one account is logged and the run continues with the next account.
 

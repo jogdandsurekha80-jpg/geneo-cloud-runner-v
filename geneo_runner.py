@@ -23,6 +23,8 @@ from playwright.sync_api import sync_playwright
 # ---------------- CONFIG ----------------
 IST = ZoneInfo("Asia/Kolkata")
 HOME_URL = "https://learn.geneo.in/home"
+# /home opens on the Learn tab. Active assessments live behind the Assess tab, which navigates here.
+ASSESS_DASH_URL = "https://learn.geneo.in/student-homework-dash"
 PROFILE_DIR = os.path.abspath("./geneo_chrome_profile")
 DEBUG_DIR = os.path.abspath("./debug_screenshots")
 DOM_DIR = os.path.abspath("./dom_dumps")
@@ -1316,6 +1318,185 @@ def wait_for_dashboard_ready(page, timeout_s: float = 15.0) -> str:
     return last_text
 
 
+def _safe_body_text(page) -> str:
+    try:
+        return page.locator("body").inner_text()
+    except Exception:
+        return ""
+
+
+def open_assess_tab(page) -> bool:
+    """Geneo /home opens on the Learn tab; active assessments are behind the Assess tab
+    (/student-homework-dash, headed 'Your Assessments'). Clicks the Assess tab and waits for
+    the assessments page; falls back to loading the route directly if the tab click fails."""
+    try:
+        if _looks_like_assess_page(page):
+            return True
+
+        def on_assess_page() -> bool:
+            try:
+                url = page.url or ""
+            except Exception:
+                url = ""
+            if "student-homework-dash" in url:
+                return True
+            txt = _safe_body_text(page)
+            return bool(re.search(r"Your\s+Assessments|No\s+Active\s+Assessments|Active\s+Assessments", txt, re.I))
+
+        ts = now_ist().strftime("%H:%M:%S")
+        print(f"[{ts}] [ASSESS] Opening Assess tab (assessments are not on the Learn home tab)...", flush=True)
+        clicked = False
+        assess_rx = re.compile(r"^assess$", re.I)
+        try:
+            assess_btn = page.get_by_role("button", name=assess_rx).first
+            if assess_btn.is_visible():
+                try:
+                    assess_btn.scroll_into_view_if_needed()
+                    assess_btn.click(timeout=6000)
+                    clicked = True
+                except Exception:
+                    try:
+                        assess_btn.click(force=True, timeout=5000)
+                        clicked = True
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if not clicked:
+            clicked = click_first_visible([
+                page.get_by_role("tab", name=assess_rx),
+                page.get_by_role("button", name=assess_rx),
+                page.get_by_text(assess_rx),
+            ])
+        if not clicked:
+            try:
+                clicked = bool(page.evaluate("""() => {
+                    const els = [...document.querySelectorAll('button,[role="button"],[role="tab"],a')];
+                    const target = els.find(el => ((el.innerText || '').trim().toLowerCase() === 'assess')
+                        && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+                    if (!target) return false;
+                    target.click();
+                    return true;
+                }"""))
+            except Exception:
+                clicked = False
+
+        if clicked:
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if on_assess_page():
+                    break
+                try:
+                    page.wait_for_timeout(300)
+                except Exception:
+                    time.sleep(0.3)
+
+        if not on_assess_page():
+            print(
+                f"[{now_ist().strftime('%H:%M:%S')}] [ASSESS] Assess tab click did not open assessments page "
+                f"(url={getattr(page, 'url', '?')}) - loading {ASSESS_DASH_URL} directly...",
+                flush=True,
+            )
+            try:
+                page.goto(ASSESS_DASH_URL, wait_until="domcontentloaded", timeout=30000)
+            except Exception as e:
+                print(f"[WARN] Direct Assess navigation failed: {str(e)[:120]}", flush=True)
+                return False
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if on_assess_page():
+                    break
+                try:
+                    page.wait_for_timeout(300)
+                except Exception:
+                    time.sleep(0.3)
+
+        ok = on_assess_page()
+        print(
+            f"[{now_ist().strftime('%H:%M:%S')}] [ASSESS] Assessments page "
+            f"{'opened' if ok else 'NOT detected'} (url={getattr(page, 'url', '?')})",
+            flush=True,
+        )
+        return ok
+    except Exception as e:
+        print(f"[WARN] open_assess_tab failed: {str(e)[:140]}", flush=True)
+        return False
+
+
+def _looks_like_assess_page(page) -> bool:
+    try:
+        url = page.url or ""
+    except Exception:
+        url = ""
+    if "student-homework-dash" in url or "fa-start-cover" in url or "fa-active-assessment" in url:
+        return True
+    txt = _safe_body_text(page)
+    return bool(re.search(r"Your\s+Assessments|Active\s+Assessments|No\s+Active\s+Assessments", txt, re.I))
+
+
+CARD_STATUS_RE = re.compile(
+    r"(?mi)^\s*(In\s+Progress|Pending|Not\s+Submitted|Exited|Starts\s+In|Resume|"
+    r"Completed(?:\s+with\s+\d+%)?|Submitted|Evaluation\s+in\s+Progress|Evaluation\s+not\s+Started)\s*$"
+)
+
+
+def wait_for_assessments_loaded(page, timeout_s: float = 25.0) -> str:
+    """Waits for the Assess dashboard (/student-homework-dash) to finish fetching assessments.
+
+    The page briefly renders 'No Active Assessments' before its first fetch starts and then shows
+    skeleton cards, so we wait past the skeleton and require the empty state to stay stable."""
+    deadline = time.time() + timeout_s
+    last_text = ""
+    empty_since = None
+    try:
+        page.wait_for_timeout(900)
+    except Exception:
+        pass
+    while time.time() < deadline:
+        if is_loading_overlay_visible(page):
+            empty_since = None
+            try:
+                page.wait_for_timeout(350)
+            except Exception:
+                time.sleep(0.35)
+            continue
+        text = _safe_body_text(page)
+        last_text = text
+        loading_skeleton = False
+        try:
+            loading_skeleton = page.locator(".MuiSkeleton-root").first.is_visible()
+        except Exception:
+            loading_skeleton = False
+        if loading_skeleton:
+            empty_since = None
+            try:
+                page.wait_for_timeout(350)
+            except Exception:
+                time.sleep(0.35)
+            continue
+        if CARD_STATUS_RE.search(text):
+            # Cards are rendered; give the list a moment to settle before scanning
+            try:
+                page.wait_for_timeout(600)
+            except Exception:
+                pass
+            return _safe_body_text(page)
+        if re.search(r"Error\s+Occured|Error\s+Occurred", text, re.I):
+            return text
+        if re.search(r"No\s+Active\s+Assessments", text, re.I):
+            if empty_since is None:
+                empty_since = time.time()
+            elif time.time() - empty_since >= 1.5:
+                return text
+        else:
+            empty_since = None
+        try:
+            page.wait_for_timeout(350)
+        except Exception:
+            time.sleep(0.35)
+    return last_text
+
+
 def dismiss_blocking_modal(page) -> bool:
     """Clears Fullscreen warning or blocking popups WITHOUT ever pressing Escape (which breaks fullscreen)
     and without ever clicking End Test / Exit."""
@@ -2573,15 +2754,129 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
 
 # ---------------- MAIN CYCLE ----------------
 def find_actionable_card_badge(page):
-    """Prioritize In Progress, Resume, and Pending badges before Not Submitted."""
-    for pattern in (r"^In\s+Progress$", r"^Resume$", r"^Pending$", r"^Not\s+Submitted$"):
-        loc = page.get_by_text(re.compile(pattern, re.I)).first
+    """Finds the highest-priority actionable assessment status pill on the Assess dashboard.
+
+    Geneo renders each assessment as a clickable card div whose status pill reads 'In Progress',
+    'Pending' (active tab) or 'Not Submitted' (ended tab). The pill text can carry trailing spaces,
+    so patterns allow surrounding whitespace. Priority: In Progress > Resume > Pending > Not Submitted."""
+    for pattern, label in (
+        (r"^In\s+Progress\s*$", "In Progress"),
+        (r"^Resume(?:\s+Test)?\s*$", "Resume"),
+        (r"^Pending\s*$", "Pending"),
+        (r"^Not\s+Submitted\s*$", "Not Submitted"),
+    ):
+        loc = page.get_by_text(re.compile(pattern, re.I))
         try:
-            if loc.is_visible():
-                label = re.sub(r"\\s\+", " ", pattern.strip("^$"))
-                return loc, label
+            cnt = loc.count()
+        except Exception:
+            cnt = 0
+        for i in range(cnt):
+            el = loc.nth(i)
+            try:
+                if el.is_visible():
+                    return el, label
+            except Exception:
+                continue
+    return None, ""
+
+
+def click_assessment_card(page, badge) -> bool:
+    """Clicks an assessment card via its status pill and returns True once navigation occurs."""
+    before_url = page.url
+
+    def wait_url_change(timeout_s: float = 5.0) -> bool:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                if page.url != before_url:
+                    return True
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                time.sleep(0.25)
+        return False
+
+    try:
+        badge.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    try:
+        badge.click(timeout=4000)
+    except Exception:
+        try:
+            badge.click(force=True)
+        except Exception:
+            pass
+    if wait_url_change(4.0):
+        return True
+
+    # Fallback 1: JS click on the nearest ancestor with cursor:pointer (the card root has onClick)
+    try:
+        clicked_js = badge.evaluate("""(el) => {
+            let cur = el;
+            for (let i = 0; i < 8 && cur; i++, cur = cur.parentElement) {
+                const st = window.getComputedStyle(cur);
+                if (st.cursor === 'pointer') {
+                    cur.click();
+                    return true;
+                }
+            }
+            return false;
+        }""")
+        if clicked_js and wait_url_change(5.0):
+            return True
+    except Exception:
+        pass
+
+    # Fallback 2: click card container ancestors
+    for xp in (
+        "xpath=ancestor::*[contains(@class,'MuiCard') or contains(@class,'MuiPaper') or contains(@class,'MuiBox-root') or @role='button'][1]",
+        "xpath=ancestor::div[contains(@class,'MuiBox-root')][2]",
+    ):
+        try:
+            badge.locator(xp).click(force=True, timeout=3000)
+            if wait_url_change(4.0):
+                return True
         except Exception:
             continue
+
+    # Fallback 3: click slightly up-left of the status pill (card body)
+    try:
+        box = badge.bounding_box()
+        if box:
+            page.mouse.click(max(100, box["x"] - 120), max(100, box["y"] - 30))
+            if wait_url_change(4.0):
+                return True
+    except Exception:
+        pass
+    return page.url != before_url
+
+
+def find_actionable_on_assess_pages(page, max_pages: int = 5):
+    """Scans the Assess dashboard and up to max_pages-1 further pagination pages for an actionable card."""
+    badge, label = find_actionable_card_badge(page)
+    if badge is not None:
+        return badge, label
+    for _ in range(1, max_pages):
+        next_btn = page.locator("button[aria-label='Go to next page'], button[title='Go to next page']").first
+        try:
+            if next_btn.count() == 0 or not next_btn.is_visible() or not is_element_enabled(next_btn):
+                break
+            next_btn.scroll_into_view_if_needed()
+            next_btn.click(timeout=4000)
+            page.wait_for_timeout(1800)
+            try:
+                if page.locator(".MuiSkeleton-root").first.is_visible():
+                    page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            badge, label = find_actionable_card_badge(page)
+            if badge is not None:
+                return badge, label
+        except Exception:
+            break
     return None, ""
 
 
@@ -2601,48 +2896,77 @@ def run_cycle(
     save_debug(page, "01a_dashboard_ready")
     if verify:
         dump_dom(page, "01a_dashboard_ready")
-    if "No Active Assessments" in body_text:
-        print(f"[{now_ist().strftime('%H:%M:%S')}] Login OK — 0 active assessments.", flush=True)
+
+    # /home starts on the Learn tab; active assessments are on the Assess tab (/student-homework-dash).
+    assess_ok = False
+    try:
+        assess_ok = open_assess_tab(page)
+    except Exception as e:
+        print(f"[WARN] Assess tab navigation error: {str(e)[:140]}", flush=True)
+    if assess_ok:
+        body_text = wait_for_assessments_loaded(page, timeout_s=25.0)
+        save_debug(page, "01b_assess_ready")
+        if verify:
+            dump_dom(page, "01b_assess_ready")
+
+    if re.search(r"No\s+Active\s+Assessments", body_text, re.I):
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Login OK — 0 active assessments (Assess tab).", flush=True)
         return {"login_ok": True, "dashboard_status": "0 active assessments", "subjects_done": 0, "answered": 0}
 
-    badge, label = find_actionable_card_badge(page)
+    if re.search(r"Error\s+Occured|Error\s+Occurred", body_text, re.I):
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Assess dashboard showed an error while loading assessments.", flush=True)
+        save_debug(page, "01b_assess_error")
+        dump_dom(page, "01b_assess_error")
+        return {"login_ok": True, "dashboard_status": "assess dashboard error", "subjects_done": 0, "answered": 0}
+
+    if assess_ok:
+        badge, label = find_actionable_on_assess_pages(page)
+    else:
+        # Last-resort compatibility: older/alternate dashboards may expose cards directly on /home
+        badge, label = find_actionable_card_badge(page)
+
     if badge is None:
-        print(f"[{now_ist().strftime('%H:%M:%S')}] Dashboard loaded — no pending/resume card found.", flush=True)
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Dashboard loaded — no pending/resume card found (url={page.url}).", flush=True)
         save_debug(page, "01a_dashboard_no_card")
+        dump_dom(page, "01a_dashboard_no_card")
         return {"login_ok": True, "dashboard_status": "dashboard loaded (no pending card)", "subjects_done": 0, "answered": 0}
 
     m_q = re.search(r"(\d+)\s+Questions", body_text, re.I)
     total_q_hint = int(m_q.group(1)) if m_q else 50
 
     print(f"[{now_ist().strftime('%H:%M:%S')}] Card found ({label}, ~{total_q_hint} Qs). Opening...", flush=True)
-    before_click_url = page.url
-    badge.click(force=True)
-    page.wait_for_timeout(2500)
-    if page.url == before_click_url:
+    opened = click_assessment_card(page, badge)
+    if not opened:
+        popup_text = ""
         try:
-            badge.locator(
-                "xpath=ancestor::*[contains(@class,'MuiCard') or contains(@class,'MuiPaper') or contains(@class,'card') or contains(@class,'Card') or self::a or @role='button'][1]"
-            ).click(force=True)
-            page.wait_for_timeout(3000)
+            popup_text = page.locator("[role='dialog'], .MuiDialog-root, .MuiModal-root").first.inner_text(timeout=1000)
         except Exception:
             pass
-    if page.url == before_click_url:
-        # Final fallback: click slightly up-left of the status pill (center of the assessment card)
-        try:
-            box = badge.bounding_box()
-            if box:
-                page.mouse.click(max(100, box["x"] - 80), max(100, box["y"] - 40))
-                page.wait_for_timeout(3000)
-        except Exception:
-            pass
+        print(
+            f"[{now_ist().strftime('%H:%M:%S')}] Card '{label}' click did not open the test "
+            f"(url={page.url}, popup={popup_text[:120]!r}).",
+            flush=True,
+        )
+        save_debug(page, "01a_card_popup")
+        dump_dom(page, "01a_card_popup")
+        return {
+            "login_ok": True,
+            "dashboard_status": f"card '{label}' click did not navigate (popup/no navigation)",
+            "subjects_done": 0,
+            "answered": 0,
+        }
 
-    # Wait for /fa/start-exam subjects list to finish loading
+    # Wait for /fa-start-cover (or /fa-active-assessment) subjects list to finish loading
     subj_rx = re.compile(r"^(start\s+test|resume\s+test|start|resume)$", re.I)
     try:
-        page.get_by_text(subj_rx).first.wait_for(state="visible", timeout=12000)
+        page.get_by_text(subj_rx).first.wait_for(state="visible", timeout=15000)
     except PWTimeout:
-        pass
+        try:
+            page.get_by_role("button", name=subj_rx).first.wait_for(state="visible", timeout=3000)
+        except Exception:
+            pass
     card_url = page.url
+    print(f"[{now_ist().strftime('%H:%M:%S')}] Opened assessment page: {card_url}", flush=True)
     save_debug(page, "01b_subjects_page")
 
     start_ts = time.time()
