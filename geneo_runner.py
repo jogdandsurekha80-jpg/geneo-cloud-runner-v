@@ -1099,8 +1099,12 @@ def verify_openai_provider(provider: str, png_bytes: bytes, max_models: int = 3)
     return False, last_err
 
 
-def verify_ai_providers() -> tuple[bool, str]:
-    """Smoke-tests every configured AI provider; verification passes if at least one works."""
+def verify_ai_providers(stop_on_first_success: bool = False) -> tuple[bool, str]:
+    """Smoke-tests configured AI providers; verification passes if at least one works.
+
+    stop_on_first_success=True is used by the pre-START preflight so a healthy primary provider
+    costs only one quick smoke call before clicking START/RESUME TEST.
+    """
     png_bytes = make_verify_png()
     configured = _provider_sequence(prefer_fast=False)
     parts: list[str] = []
@@ -1117,10 +1121,22 @@ def verify_ai_providers() -> tuple[bool, str]:
         if ok:
             working += 1
             parts.append(f"{provider}=PASS ({info})")
+            if stop_on_first_success:
+                parts.append("stopped after first working provider")
+                break
         else:
             parts.append(f"{provider}=FAIL ({info[:160]})")
     summary = f"working={working}/{len(configured)} | " + " ; ".join(parts) if configured else "no AI providers configured"
     return working > 0, summary
+
+
+def preflight_ai_providers() -> tuple[bool, str]:
+    """Pre-START gate: True once at least one configured vision provider answers a smoke-test image.
+
+    Called before clicking START/RESUME TEST so a timed exam is never started/resumed while every
+    vision provider is unavailable (the runner never blind-answers a real exam).
+    """
+    return verify_ai_providers(stop_on_first_success=True)
 
 
 def dismiss_login_modals(page) -> bool:
@@ -3270,6 +3286,37 @@ def run_cycle(
     card_url = page.url
     print(f"[{now_ist().strftime('%H:%M:%S')}] Opened assessment page: {card_url}", flush=True)
     save_debug(page, "01b_subjects_page")
+
+    # Pre-START AI preflight: START/RESUME TEST starts the exam timer, so never click it unless at
+    # least one vision provider can actually answer a smoke-test image right now.
+    try:
+        preflight_ok, preflight_info = preflight_ai_providers()
+    except Exception as e:
+        preflight_ok, preflight_info = False, f"preflight error: {str(e)[:180]}"
+    print(
+        f"[{now_ist().strftime('%H:%M:%S')}] AI preflight before START/RESUME TEST: "
+        f"{'PASS' if preflight_ok else 'FAIL'} ({preflight_info})",
+        flush=True,
+    )
+    if not preflight_ok:
+        reason = f"preflight failed: {preflight_info}"
+        print(
+            f"[{now_ist().strftime('%H:%M:%S')}] Not starting/resuming '{label}' — {reason}",
+            flush=True,
+        )
+        save_debug(page, "98_ai_unavailable")
+        dump_dom(page, "98_ai_unavailable")
+        send_alert(
+            "Geneo AI Unavailable — exam not started/resumed (no blind answers)\n"
+            f"- Assessment card: {label}\n"
+            f"- Reason: {reason}"
+        )
+        return {
+            "login_ok": True,
+            "dashboard_status": f"ai unavailable (no blind answers): {reason}",
+            "subjects_done": 0,
+            "answered": 0,
+        }
 
     start_ts = time.time()
     total_answered = 0
