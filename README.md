@@ -4,14 +4,37 @@ Automates Geneo assessments with a **multi-provider AI vision router**. Any one 
 
 ## Required GitHub Secrets
 
-Add these in **Settings -> Secrets and variables -> Actions**:
+Add these in **Settings -> Secrets and variables -> Actions -> Secrets**:
 
 | Secret | Purpose |
 |---|---|
-| `GENEO_USER` | Geneo login user ID |
-| `GENEO_PASS` | Geneo login password |
+| `GENEO_ACCOUNTS` | Multi-account login list (recommended). JSON array `[{"user":"id1","pass":"pw1"},{"user":"id2","pass":"pw2"}]`, a JSON map `{"id1":"pw1","id2":"pw2"}`, or one `user,pass` per line |
+| `GENEO_USER` | Legacy single-account Geneo login user ID (used only when `GENEO_ACCOUNTS` is empty) |
+| `GENEO_PASS` | Legacy single-account Geneo login password |
 
 Plus **at least one** AI provider below.
+
+### Multi-account sequential solving
+
+When `GENEO_ACCOUNTS` contains several accounts, every run processes them **one after another** in list order:
+
+1. Clear browser cookies/storage from any previous account so the next login starts clean.
+2. Log in with the account's Geneo ID and password.
+3. Check the dashboard and solve its active assessment (if any).
+4. Save that account's debug screenshots/DOM under `debug_screenshots/` and `dom_dumps/` with an account prefix (`acct01_*.png`, `acct02_*.png`, ...), uploaded in the `debug-artifacts` artifact.
+5. Move on to the next account. A login failure or error on one account is logged and the run continues with the next account.
+
+Set the repository variable `GENEO_MAX_ACCOUNTS` (default **5**) to choose how many accounts from the list are handled per run. Accounts beyond the limit are skipped on that run. Example `GENEO_ACCOUNTS` secret:
+
+```json
+[
+  {"user": "geneo_id_1", "pass": "password_1"},
+  {"user": "geneo_id_2", "pass": "password_2"},
+  {"user": "geneo_id_3", "pass": "password_3"}
+]
+```
+
+Never put passwords in repository Variables (they are visible on a public repo); `GENEO_ACCOUNTS` must be a **Secret**. Full Geneo IDs and passwords are never printed in logs or alerts — logs show masked IDs such as `st***m` and `acct01` batch slots instead.
 
 ## Supported AI Providers
 
@@ -79,7 +102,19 @@ Optional variables (defaults shown):
   - Rate limit / bad JSON: model cooled down, then other models/providers are tried.
   - 5xx / timeout: provider cooled down briefly.
   - Daily quota / billing error: provider disabled for the current run.
-- **Cross-provider recheck (on by default):** Pass 2 of every question is answered by a *different* provider than Pass 1 when one is available, then Pass 3 audits any disagreement. If every alternative fails, it retries the Pass 1 provider instead of giving up.
+- **Cross-provider recheck (on by default):** Pass 2 of every question is answered by a *different* provider than Pass 1 when one is available, Pass 3 audits with yet another provider when available, and in max-effort mode a non-unanimous result gets a 4th independent tie-breaker pass. If every alternative fails, excluded providers are retried instead of giving up.
+- **Text-only model detection (DeepSeek-style fallback):** if a model's `content` or `reasoning_content` says it did not receive/cannot see the image (e.g. "no image attached", "image omitted", "cannot see the screenshot"), the runner raises `VisionIgnoredError`, rejects even a hallucinated JSON answer, cools that model down (default 120 s via `AI_MODEL_COOLDOWN_SEC`), and immediately switches to the next provider in the order — Gemini if configured. During the cooldown the next questions skip that model and go straight to the vision provider; after the cooldown the router tries the configured order again (so DeepSeek is retried first only if you explicitly put it first). Every Geneo question is a screenshot, so a text-only model like bypassed.sh's free `deepseek-v4.1-flash-unlocked-free` can never actually solve a Geneo question — configure a vision provider such as `GEMINI_API_KEY` (or a paid/vision bypassed.sh model). Default order already puts Gemini before bypassed.sh; to try DeepSeek first and fall back to Gemini per question, set `AI_PROVIDER_ORDER=bypassed,gemini,openrouter,cerebras,groq,custom` and keep a Gemini key configured.
+
+## Max-Effort Solving
+
+Max-effort mode is **ON by default** (`GENEO_MAX_EFFORT=true`; set the variable to `false` to opt out):
+
+- **Always 3 independent passes** per question: initial solve, blind recheck from a different provider, and strict examiner audit. Pass 1's "high confidence" never skips rechecks.
+- **4th tie-breaker pass** whenever the first three checks are not unanimous (2-1 split, 2-2 split, or 3-way split); majority/confidence resolves the vote.
+- **Strongest models throughout:** no downgrade to fast models after 10 minutes and no rush-mode shortcuts after 13 minutes. `GENEO_MIN_RECHECKS`/`GENEO_MAX_RECHECKS` cannot lower the 3–4 pass floor while max effort is on.
+- Max effort applies the full verification to every account in a multi-account run. The per-assessment hard cutoff (`HARD_LIMIT_SEC`, 14:30) still force-submits before Geneo's 15-minute limit so answers already chosen are not lost.
+
+To restore the older speed shortcuts (skip pass 3 when Pass 1 is very confident, switch to fast models at 10:00, skip passes in the last minutes when confident), set the repository variable `GENEO_MAX_EFFORT` to `false`.
 
 ## Optional Repository Variables
 
@@ -87,6 +122,11 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `GENEO_MAX_ACCOUNTS` | `5` | Maximum number of accounts from `GENEO_ACCOUNTS` solved sequentially per run |
+| `GENEO_MAX_EFFORT` | `true` | Max-effort verification (3 passes + 4th tie-breaker, strongest models, no rush shortcuts) |
+| `GENEO_MIN_RECHECKS` | `2` (raised to 3 in max effort) | Minimum passes per question |
+| `GENEO_MAX_RECHECKS` | `3` (raised to 4 in max effort) | Maximum passes per question (including tie-breaker) |
+| `GENEO_SURE_CONFIDENCE` | `0.90` | Confidence threshold used by standard-mode shortcuts and confidence scoring |
 | `AI_PROVIDER_ORDER` | `gemini,openrouter,cerebras,groq,custom,bypassed` | Provider priority for normal passes |
 | `AI_PROVIDER_ORDER_FAST` | `groq,gemini,cerebras,openrouter,custom,bypassed` | Provider priority after the fast/rush cutoff |
 | `AI_CROSS_PROVIDER_RECHECK` | `true` | Set `false` to disable cross-provider Pass 2 |
@@ -114,6 +154,8 @@ The workflow runs automatically using the cron schedule in `.github/workflows/ge
 - **Sun 13:00-14:00 IST** — every 10-15 minutes
 
 Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
+
+Each triggered run works through the accounts in `GENEO_ACCOUNTS` up to `GENEO_MAX_ACCOUNTS` (default 5), in order. Each account can spend up to ~15 minutes on its assessment, so the workflow job timeout is **180 minutes**; if you set `GENEO_MAX_ACCOUNTS` much higher than about 10, raise `timeout-minutes` in `.github/workflows/geneo.yml` (GitHub's maximum is 360). Runs are serialized by the `geneo-single-run` concurrency group. Debug screenshots for every account are uploaded as the `debug-artifacts` artifact (`acct01_*.png`, `acct02_*.png`, ...).
 
 Keep these points in mind for hands-off operation:
 

@@ -39,7 +39,9 @@ concurrency:
 jobs:
   check-and-solve:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Each account can take up to ~15 min (assessment cap) + login/switch time. Default GENEO_MAX_ACCOUNTS=5
+    # fits easily; raise this if you configure many more accounts.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -71,8 +73,17 @@ jobs:
 
       - name: Run Geneo check
         env:
+          # Multi-account login (recommended): GENEO_ACCOUNTS secret = JSON list [{"user":"...","pass":"..."}]
+          # or "user,pass" lines. Legacy single account still works with GENEO_USER + GENEO_PASS.
+          GENEO_ACCOUNTS: ${{ secrets.GENEO_ACCOUNTS }}
+          GENEO_MAX_ACCOUNTS: ${{ vars.GENEO_MAX_ACCOUNTS }}
           GENEO_USER: ${{ secrets.GENEO_USER }}
           GENEO_PASS: ${{ secrets.GENEO_PASS }}
+          # Max-effort solving (default true unless variable GENEO_MAX_EFFORT=false)
+          GENEO_MAX_EFFORT: ${{ vars.GENEO_MAX_EFFORT }}
+          GENEO_MIN_RECHECKS: ${{ vars.GENEO_MIN_RECHECKS }}
+          GENEO_MAX_RECHECKS: ${{ vars.GENEO_MAX_RECHECKS }}
+          GENEO_SURE_CONFIDENCE: ${{ vars.GENEO_SURE_CONFIDENCE }}
           # AI router: configure ANY one or more providers below (at least one required; empty = off)
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}

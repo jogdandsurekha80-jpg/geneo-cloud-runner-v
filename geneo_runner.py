@@ -77,6 +77,97 @@ def _split_csv(raw: str) -> list[str]:
     return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
 
+def mask_user(user: str) -> str:
+    """Masks a Geneo user ID for public Actions logs."""
+    u = (user or "").strip()
+    if len(u) <= 2:
+        return "**"
+    if len(u) <= 5:
+        return f"{u[0]}***"
+    return f"{u[:2]}***{u[-1]}"
+
+
+def parse_geneo_accounts(raw: str) -> list[tuple[str, str]]:
+    """Parses the GENEO_ACCOUNTS secret into ordered (user, password) pairs.
+
+    Accepted formats:
+    - JSON array of objects: [{"user": "id1", "pass": "pw1"}, ...]
+      (aliases: username/geneo_id/id/email and password)
+    - JSON object map: {"id1": "pw1", "id2": "pw2"}
+    - Plain lines: "user,pass" or "user:pass" (one account per line, # comments allowed)
+    Duplicate user IDs are ignored (first entry wins).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    entries: list[tuple[str, str]] = []
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+        except Exception as e:
+            raise ValueError(f"GENEO_ACCOUNTS is not valid JSON: {e}") from e
+        if isinstance(data, dict):
+            if any(k in data for k in ("user", "username", "geneo_id", "id", "email", "pass", "password")):
+                data = [data]
+            else:
+                data = [{"user": k, "pass": v} for k, v in data.items()]
+        if not isinstance(data, list):
+            raise ValueError("GENEO_ACCOUNTS JSON must be a list of {user, pass} objects or an object map")
+        for item in data:
+            if isinstance(item, dict):
+                user = str(
+                    item.get("user") or item.get("username") or item.get("geneo_id")
+                    or item.get("id") or item.get("email") or ""
+                ).strip()
+                pwd = str(item.get("pass") or item.get("password") or "").strip()
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                user, pwd = str(item[0]).strip(), str(item[1]).strip()
+            else:
+                continue
+            if user and pwd:
+                entries.append((user, pwd))
+    else:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "\t" in line:
+                user, pwd = line.split("\t", 1)
+            elif "," in line:
+                user, pwd = line.split(",", 1)
+            elif ":" in line:
+                user, pwd = line.split(":", 1)
+            else:
+                continue
+            user, pwd = user.strip(), pwd.strip()
+            if user and pwd:
+                entries.append((user, pwd))
+
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for user, pwd in entries:
+        key = user.lower()
+        if key in seen:
+            print(f"[ACCOUNTS WARN] Duplicate Geneo user ignored: {mask_user(user)}", flush=True)
+            continue
+        seen.add(key)
+        unique.append((user, pwd))
+    return unique
+
+
+GENEO_ACCOUNTS_RAW = env_str("GENEO_ACCOUNTS", "")
+GENEO_ACCOUNTS_ERROR = ""
+try:
+    GENEO_ACCOUNTS = parse_geneo_accounts(GENEO_ACCOUNTS_RAW)
+except ValueError as exc:
+    GENEO_ACCOUNTS = []
+    GENEO_ACCOUNTS_ERROR = str(exc)
+if not GENEO_ACCOUNTS and not GENEO_ACCOUNTS_ERROR and GENEO_USER and GENEO_PASS:
+    GENEO_ACCOUNTS = [(GENEO_USER, GENEO_PASS)]
+# Sequential multi-account limit: solve at most this many accounts per run (in GENEO_ACCOUNTS order).
+GENEO_MAX_ACCOUNTS = env_int("GENEO_MAX_ACCOUNTS", 5, minimum=1)
+
+
 # --- AI router: multi-provider vision routing with fallback + cross-provider recheck ---
 # Provider priority can be changed with AI_PROVIDER_ORDER / AI_PROVIDER_ORDER_FAST, e.g.
 #   AI_PROVIDER_ORDER="openrouter,gemini,cerebras,groq,custom"
@@ -230,27 +321,35 @@ PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
 HARD_LIMIT_SEC = 870      # 14:30 -> force submit (< 15:00 total)
 MAX_DAILY_RUNS = int(os.environ.get("MAX_DAILY_RUNS", "55") or "55")  # free-tier minutes guard
-MIN_RECHECKS = max(2, int(os.environ.get("GENEO_MIN_RECHECKS", "2")))
-MAX_RECHECKS = max(MIN_RECHECKS, int(os.environ.get("GENEO_MAX_RECHECKS", "3")))
-SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90"))
+# Max-effort mode (default ON): never take the rush/downgrade shortcuts. Every question gets the full
+# multi-pass verification with the strongest models, and non-unanimous checks get a 4th tie-breaker pass.
+MAX_EFFORT = env_bool("GENEO_MAX_EFFORT", True)
+_env_min_rechecks = int(os.environ.get("GENEO_MIN_RECHECKS", "2") or "2")
+_env_max_rechecks = int(os.environ.get("GENEO_MAX_RECHECKS", "3") or "3")
+MIN_RECHECKS = max(3 if MAX_EFFORT else 2, _env_min_rechecks)
+MAX_RECHECKS = max(MIN_RECHECKS, 4 if MAX_EFFORT else 0, _env_max_rechecks)
+SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90") or "0.90")
 ANSWER_CACHE_PATH = os.path.abspath("./answer_cache.json")  # persistent per-question decision cache
 AUTO_CONFIRM_SEC = float(os.environ.get("GENEO_AUTO_CONFIRM_SEC", "3") or "3")  # --auto-confirm wait
+DEBUG_PREFIX = ""  # set to "acct01_" etc. while solving a multi-account batch so debug files never collide
 
 LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
 NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
 
 
 def validate_secrets() -> None:
-    missing = [
-        name for name, val in [
-            ("GENEO_USER", GENEO_USER),
-            ("GENEO_PASS", GENEO_PASS),
-        ] if not val
-    ]
-    if missing:
+    if GENEO_ACCOUNTS_ERROR:
         raise RuntimeError(
-            f"Missing required GitHub Secrets / .env vars: {', '.join(missing)}. "
-            "Add them in .env locally or Settings -> Secrets and variables -> Actions."
+            f"Invalid GENEO_ACCOUNTS secret: {GENEO_ACCOUNTS_ERROR}. "
+            'Use a JSON array like [{"user":"id1","pass":"pw1"},{"user":"id2","pass":"pw2"}] '
+            "or one 'user,pass' per line in Settings -> Secrets and variables -> Actions -> Secrets."
+        )
+    if not GENEO_ACCOUNTS:
+        raise RuntimeError(
+            "Missing required GitHub Secrets / .env vars: set GENEO_ACCOUNTS (JSON array of "
+            '[{"user":"...","pass":"..."}] or "user,pass" lines) for one or more accounts, or the '
+            "legacy GENEO_USER + GENEO_PASS pair. Add them in .env locally or "
+            "Settings -> Secrets and variables -> Actions -> Secrets."
         )
     if not VISION_PROVIDERS:
         raise RuntimeError(
@@ -634,7 +733,7 @@ def supervised_input(prompt: str, auto_confirm: bool = False, timeout_s: float =
 
 def save_debug(page, name: str) -> None:
     try:
-        path = os.path.join(DEBUG_DIR, f"{name}.png")
+        path = os.path.join(DEBUG_DIR, f"{DEBUG_PREFIX}{name}.png")
         page.screenshot(path=path, full_page=False)
     except Exception:
         pass
@@ -667,7 +766,7 @@ def dump_dom(page, stage: str) -> None:
             }
             return { url: location.href, title: document.title, vw: window.innerWidth, vh: window.innerHeight, elements: items };
         }""")
-        out = os.path.join(DOM_DIR, f"{stage}.json")
+        out = os.path.join(DOM_DIR, f"{DEBUG_PREFIX}{stage}.json")
         blob = json.dumps(data, indent=2, ensure_ascii=False)
         # Sanitize control chars and cap at 30 KB
         blob = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", blob)
@@ -1027,7 +1126,37 @@ def dismiss_login_modals(page) -> bool:
     return cleared
 
 
-def ensure_logged_in(page) -> bool:
+def reset_browser_session(page) -> None:
+    """Clears cookies + site storage so the next account starts logged out and gets a fresh login."""
+    ctx = page.context
+    try:
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=25000)
+    except Exception:
+        pass
+    try:
+        cdp = ctx.new_cdp_session(page)
+        try:
+            cdp.send("Storage.clearDataForOrigin", {"origin": "https://learn.geneo.in", "storageTypes": "all"})
+        finally:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"[WARN] Storage clear via CDP failed: {str(e)[:120]}", flush=True)
+    try:
+        page.evaluate("() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }")
+    except Exception:
+        pass
+    try:
+        ctx.clear_cookies()
+    except Exception as e:
+        print(f"[WARN] Cookie clear failed: {str(e)[:120]}", flush=True)
+
+
+def ensure_logged_in(page, user: str | None = None, password: str | None = None) -> bool:
+    login_user = (GENEO_USER if user is None else user).strip()
+    login_pass = GENEO_PASS if password is None else password
     page.goto(HOME_URL, wait_until="domcontentloaded", timeout=35000)
     # Wait up to 10s for either login screen/cookie modal OR dashboard content to hydrate
     wait_end = time.time() + 10.0
@@ -1072,14 +1201,14 @@ def ensure_logged_in(page) -> bool:
             except Exception:
                 dismiss_login_modals(page)
                 user_input.click(force=True, timeout=6000)
-            user_input.fill(GENEO_USER)
+            user_input.fill(login_user)
             page.wait_for_timeout(400)
 
             next_loc = page.get_by_role("button", name=re.compile(r"^(next|continue|proceed)$", re.I)).first
             try:
                 if next_loc.is_visible() and not is_element_enabled(next_loc):
                     user_input.fill("")
-                    user_input.press_sequentially(GENEO_USER, delay=25)
+                    user_input.press_sequentially(login_user, delay=25)
                     page.wait_for_timeout(400)
             except Exception:
                 pass
@@ -1109,7 +1238,7 @@ def ensure_logged_in(page) -> bool:
             except Exception:
                 dismiss_login_modals(page)
                 pwd_input.click(force=True, timeout=6000)
-            pwd_input.fill(GENEO_PASS)
+            pwd_input.fill(login_pass)
             page.wait_for_timeout(300)
 
             cb = page.locator("input[type='checkbox']").first
@@ -1122,7 +1251,7 @@ def ensure_logged_in(page) -> bool:
                 if start_loc.is_visible() and not is_element_enabled(start_loc):
                     pwd_input.click(timeout=4000)
                     pwd_input.fill("")
-                    pwd_input.press_sequentially(GENEO_PASS, delay=30)
+                    pwd_input.press_sequentially(login_pass, delay=30)
                     page.wait_for_timeout(400)
             except Exception:
                 pass
@@ -1265,6 +1394,12 @@ Identify which check (if either) made a mistake, verify the exact correct answer
   "confidence": 0.98
 }}"""
 
+TIEBREAK_PROMPT_4 = RECHECK_PROMPT_2 + """
+A panel of earlier independent checks did not reach a unanimous answer. You are the independent tie-breaker:
+ignore the panel completely, solve the question from first principles, and double-check every calculation,
+negation, unit, diagram label, and green option badge number before answering.
+Return ONLY the single valid JSON object."""
+
 
 def _extract_confidence(parsed: dict) -> float:
     raw = parsed.get("confidence", 0.85)
@@ -1313,6 +1448,27 @@ class AIProviderError(Exception):
         super().__init__(message)
         self.status = status
         self.body = body
+
+
+class VisionIgnoredError(Exception):
+    """The model replied that it did not receive/could not see the attached image (text-only model)."""
+
+
+_MISSING_IMAGE_PATTERNS = (
+    re.compile(r"\bno\s+(?:image|screenshot|picture|photo)\s+(?:(?:was|is|has\s+been)\s+)?(?:attached|provided|included|sent|given|shown|visible|received|present|available|supplied|uploaded|shared)\b", re.I),
+    re.compile(r"\b(?:image|screenshot|picture|photo)\b[^.\n]{0,30}\b(?:not|wasn't|isn't|was not|is not)\s+(?:attached|provided|included|sent|given|visible|available|received|supplied|uploaded|found)\b", re.I),
+    re.compile(r"\b(?:image|screenshot|picture|photo)\s+(?:(?:was|is)\s+)?(?:omitted|unavailable|ignored)\b", re.I),
+    re.compile(r"\b(?:image|screenshot|picture|photo)\s+(?:(?:was|is)\s+)?missing\b(?=\s*(?:[.,;:!?\n]|from\b|$))", re.I),
+    re.compile(r"\b(?:can't|cannot|can not|unable to|not able to)\s+(?:see|view|inspect|read|access|open)\s+(?:the\s+|any\s+|an?\s+)?(?:image|screenshot|picture|photo|attachment)\b", re.I),
+    re.compile(r"\b(?:didn't|did not|don't|do not)\s+(?:receive|get|see)\s+(?:an?\s+|the\s+|any\s+)?(?:image|screenshot|picture|photo|attachment)\b", re.I),
+    re.compile(r"\bno\s+(?:image|screenshot|picture|photo)\s+(?:data|input|content)\b", re.I),
+)
+
+
+def _looks_like_missing_image_notice(text: str) -> bool:
+    """Detects replies like 'no image attached' / 'image omitted' from text-only models."""
+    sample = (text or "")[:4000]
+    return any(rx.search(sample) for rx in _MISSING_IMAGE_PATTERNS)
 
 
 def _openai_vision_call(
@@ -1375,6 +1531,14 @@ def _openai_vision_call(
             str(p.get("text") or p.get("content") or "") if isinstance(p, dict) else str(p)
             for p in text
         )
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("reasoning_details") or ""
+    if isinstance(reasoning, list):
+        reasoning = " ".join(str(x) for x in reasoning)
+    # Text-only models sometimes return JSON answers while their reasoning admits the image was missing.
+    # Reject those guesses so the router switches to the next (vision-capable) provider instead of trusting them.
+    signal = f"{reasoning}\n{text if isinstance(text, str) else ''}"
+    if _looks_like_missing_image_notice(signal):
+        raise VisionIgnoredError(f"model says it did not see the image: {reasoning or text}"[:240])
     if not isinstance(text, str) or not text.strip():
         return None
     try:
@@ -1472,6 +1636,10 @@ def _openai_provider_vision_call(provider: str, prompt: str, png_bytes: bytes, t
             continue
         try:
             parsed = _openai_vision_call(spec["base_url"], spec["api_key"], model, prompt, png_bytes, temperature)
+        except VisionIgnoredError as e:
+            print(f"[ROUTER] {provider}:{model} cannot see the image ({str(e)[:150]}); switching to the next provider", flush=True)
+            _mark_model_cooldown(provider, model, AI_MODEL_COOLDOWN_SEC, "text-only model ignored image")
+            continue
         except Exception as e:
             print(f"[ROUTER WARN] {provider}:{model} failed: {str(e)[:200]}", flush=True)
             _handle_provider_error(provider, model, e)
@@ -1633,15 +1801,20 @@ def solve_current_screen(
     fast_mode: bool = False,
     ui_type: str = "",
 ) -> tuple[dict, str]:
-    """Rechecks each question 2-3 times before answering/submitting so only verified answers are clicked."""
-    prefer_fast = (not use_primary) or fast_mode
-    prompt_1 = SOLVER_PROMPT + ("\nBe concise and accurate." if fast_mode else "")
+    """Rechecks each question with independent passes before answering/submitting.
+
+    Standard mode: 2-3 passes. Max-effort mode (default): always at least 3 passes with the strongest models,
+    and a 4th independent tie-breaker whenever the first 3 checks are not unanimous.
+    """
+    effective_fast = fast_mode and not MAX_EFFORT
+    prefer_fast = ((not use_primary) or effective_fast) and not MAX_EFFORT
+    prompt_1 = SOLVER_PROMPT + ("\nBe concise and accurate." if effective_fast else "")
 
     # Pass 1: Initial solve with step-by-step reasoning
     res1, mod1 = _call_vision_once(screenshot_bytes, prompt_1, prefer_fast=prefer_fast, temperature=0.0)
     if res1 is None:
         # One clean retry before ever falling back
-        res1, mod1 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=True, temperature=0.0)
+        res1, mod1 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=prefer_fast, temperature=0.0)
     if res1 is None:
         return {
             "type": ui_type or "mcq_single",
@@ -1653,8 +1826,9 @@ def solve_current_screen(
     key1 = _canonical_answer_key(res1, ui_type)
     conf1 = _extract_confidence(res1)
 
-    # In final rush window (after 13:00), skip extra passes ONLY if Pass 1 is already >= SURE_CONFIDENCE
-    if fast_mode and conf1 >= SURE_CONFIDENCE:
+    # In final rush window (after 13:00), skip extra passes ONLY if Pass 1 is already >= SURE_CONFIDENCE.
+    # Max-effort mode never takes this shortcut.
+    if effective_fast and conf1 >= SURE_CONFIDENCE:
         res1["_verify_meta"] = {"checks": 1, "status": "rush_high_conf", "confidence": conf1}
         return res1, mod1
 
@@ -1680,8 +1854,8 @@ def solve_current_screen(
     key2 = _canonical_answer_key(res2, ui_type)
     conf2 = _extract_confidence(res2)
 
-    # Confirmed in 2 checks when both independent passes agree AND both are confident
-    if key1 == key2 and min(conf1, conf2) >= SURE_CONFIDENCE and MIN_RECHECKS <= 2:
+    # Confirmed in 2 checks when both independent passes agree AND both are confident (not in max-effort mode)
+    if key1 == key2 and min(conf1, conf2) >= SURE_CONFIDENCE and MIN_RECHECKS <= 2 and not MAX_EFFORT:
         chosen = res1 if conf1 >= conf2 else res2
         chosen["_verify_meta"] = {
             "checks": 2,
@@ -1702,7 +1876,19 @@ def solve_current_screen(
             conf2=conf2,
             reason2=str(res2.get("reasoning", ""))[:260],
         )
-        res3, mod3 = _call_vision_once(screenshot_bytes, audit_prompt, prefer_fast=False, temperature=0.0)
+        exclude_for_pass3: set[str] = set()
+        if AI_CROSS_PROVIDER_RECHECK:
+            for lbl in (mod1, mod2):
+                pr = _provider_from_label(lbl)
+                if pr:
+                    exclude_for_pass3.add(pr)
+        res3, mod3 = _call_vision_once(
+            screenshot_bytes,
+            audit_prompt,
+            prefer_fast=False,
+            temperature=0.0,
+            exclude_providers=exclude_for_pass3 or None,
+        )
         if res3 is not None:
             key3 = _canonical_answer_key(res3, ui_type)
             conf3 = _extract_confidence(res3)
@@ -1729,6 +1915,71 @@ def solve_current_screen(
                 status = "3/3 audit"
                 final_conf = round(conf3, 2)
                 chosen = res3
+
+            # Pass 4 (max effort only): independent tie-breaker whenever the first 3 checks were not unanimous.
+            if MAX_EFFORT and not (key1 == key2 == key3):
+                exclude_for_pass4: set[str] = set()
+                if AI_CROSS_PROVIDER_RECHECK:
+                    for lbl in (mod1, mod2, mod3):
+                        pr = _provider_from_label(lbl)
+                        if pr:
+                            exclude_for_pass4.add(pr)
+                res4, mod4 = _call_vision_once(
+                    screenshot_bytes,
+                    TIEBREAK_PROMPT_4,
+                    prefer_fast=False,
+                    temperature=0.1,
+                    exclude_providers=exclude_for_pass4 or None,
+                )
+                if res4 is not None:
+                    key4 = _canonical_answer_key(res4, ui_type)
+                    conf4 = _extract_confidence(res4)
+                    entries = [
+                        (key1, res1, conf1, mod1),
+                        (key2, res2, conf2, mod2),
+                        (key3, res3, conf3, mod3),
+                        (key4, res4, conf4, mod4),
+                    ]
+                    votes: dict[tuple, list[int]] = {}
+                    for i, entry in enumerate(entries):
+                        votes.setdefault(entry[0], []).append(i)
+                    counts = {k: len(v) for k, v in votes.items()}
+                    top_votes = max(counts.values())
+                    top_keys = [k for k, c in counts.items() if c == top_votes]
+                    if top_votes >= 3:
+                        chosen_key = top_keys[0]
+                    elif top_votes == 2 and len(top_keys) == 2:
+                        # 2-2 split: the group with the higher mean confidence wins; exact tie favors Pass 4.
+                        def _group_conf(k):
+                            idxs_k = votes[k]
+                            return sum(float(entries[i][2]) for i in idxs_k) / len(idxs_k)
+
+                        chosen_key = max(top_keys, key=lambda k: (_group_conf(k), key4 == k))
+                    elif top_votes == 1:
+                        # Four different answers: trust the most confident independent check (latest on tie).
+                        best_four = max(range(len(entries)), key=lambda i: (float(entries[i][2]), i))
+                        chosen_key = entries[best_four][0]
+                    else:
+                        # 2-1-1 split: if Pass 4 joined the 2-vote group, it breaks the tie; otherwise majority stands.
+                        chosen_key = key4 if counts.get(key4) == 2 else top_keys[0]
+                    idxs = votes[chosen_key]
+                    best_i = max(idxs, key=lambda i: (float(entries[i][2]), i))
+                    chosen = entries[best_i][1]
+                    final_conf = round(max(float(entries[i][2]) for i in idxs), 2)
+                    votes_for_winner = len(idxs)
+                    if votes_for_winner == 4:
+                        status4 = "4/4 confirmed"
+                    elif votes_for_winner == 1:
+                        status4 = "4/4 tiebreak decider"
+                    else:
+                        status4 = f"4/4 tiebreak {votes_for_winner}/4"
+                    chosen["_verify_meta"] = {
+                        "checks": 4,
+                        "status": status4,
+                        "confidence": final_conf,
+                        "votes": votes_for_winner,
+                    }
+                    return chosen, entries[best_i][3] or mod3 or mod2 or mod1
 
             chosen["_verify_meta"] = {"checks": 3, "status": status, "confidence": final_conf}
             return chosen, mod3 or mod2 or mod1
@@ -2162,8 +2413,9 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                     try_submit_popup(page, force_any_submit=True, supervised=supervised)
             break
 
-        use_primary = elapsed < PRIMARY_CUTOFF_SEC
-        fast_mode = elapsed >= RUSH_THRESHOLD_SEC
+        # Max-effort mode keeps the strongest models and full verification passes for the entire assessment.
+        use_primary = True if MAX_EFFORT else elapsed < PRIMARY_CUTOFF_SEC
+        fast_mode = False if MAX_EFFORT else elapsed >= RUSH_THRESHOLD_SEC
         before_sig = get_question_signature(page)
         ui_type = detect_ui_question_type(page)
 
@@ -2333,9 +2585,16 @@ def find_actionable_card_badge(page):
     return None, ""
 
 
-def run_cycle(page, supervised: bool = False, verify: bool = False) -> dict:
-    if not ensure_logged_in(page):
-        send_alert("Geneo Login Failed — check 01_after_login.png in artifacts.")
+def run_cycle(
+    page,
+    supervised: bool = False,
+    verify: bool = False,
+    user: str | None = None,
+    password: str | None = None,
+) -> dict:
+    if not ensure_logged_in(page, user=user, password=password):
+        acct_tag = f"[{DEBUG_PREFIX.rstrip('_')}] " if DEBUG_PREFIX else ""
+        send_alert(f"Geneo Login Failed {acct_tag}— check {DEBUG_PREFIX}01_after_login.png in artifacts.")
         return {"login_ok": False, "dashboard_status": "login_failed", "subjects_done": 0, "answered": 0}
 
     body_text = wait_for_dashboard_ready(page, timeout_s=15.0)
@@ -2418,14 +2677,89 @@ def run_cycle(page, supervised: bool = False, verify: bool = False) -> dict:
 
     elapsed_sec = int(time.time() - start_ts)
     mm, ss = divmod(elapsed_sec, 60)
+    acct_note = f"\n- Account batch slot: {DEBUG_PREFIX.rstrip('_')}" if DEBUG_PREFIX else ""
     send_alert(
         f"Geneo Auto-Run Complete\n"
         f"- Subjects Submitted: {subjects_done}\n"
         f"- Questions Processed: {total_answered}\n"
         f"- Total Time: {mm:02d}:{ss:02d} (Cap: 15:00)\n"
         f"- Modals Cleared: {total_modals}"
+        f"{acct_note}"
     )
     return {"login_ok": True, "dashboard_status": f"solved {subjects_done} subject(s), {total_answered} Q(s)", "subjects_done": subjects_done, "answered": total_answered}
+
+
+def run_all_accounts(page, supervised: bool = False, verify: bool = False) -> list[dict]:
+    """Logs in to each configured Geneo account in order (up to GENEO_MAX_ACCOUNTS), solves its active
+    assessments, saves per-account debug screenshots (debug_screenshots/acctNN_*.png), clears the browser
+    session, and moves on to the next account. A failure in one account never stops the remaining accounts."""
+    global DEBUG_PREFIX
+    accounts = GENEO_ACCOUNTS[:GENEO_MAX_ACCOUNTS]
+    total = len(accounts)
+    results: list[dict] = []
+    print(
+        f"[ACCOUNTS] Sequential run: {total} of {len(GENEO_ACCOUNTS)} configured account(s) "
+        f"(GENEO_MAX_ACCOUNTS={GENEO_MAX_ACCOUNTS}) | max_effort={'on' if MAX_EFFORT else 'off'} | "
+        f"passes={MIN_RECHECKS}-{MAX_RECHECKS}",
+        flush=True,
+    )
+    for idx, (user, password) in enumerate(accounts, start=1):
+        DEBUG_PREFIX = f"acct{idx:02d}_"
+        label = f"Account {idx}/{total} ({mask_user(user)})"
+        print(f"\n[{now_ist().strftime('%H:%M:%S')}] ===== {label} =====\n", flush=True)
+        t0 = time.time()
+        try:
+            reset_browser_session(page)
+            status = run_cycle(page, supervised=supervised, verify=verify, user=user, password=password)
+        except Exception as e:
+            print(f"[ERROR] {label}: {e}", flush=True)
+            try:
+                save_debug(page, "99_error")
+                dump_dom(page, "99_error")
+            except Exception:
+                pass
+            send_alert(f"Geneo Runner Error ({label}): {e}")
+            status = {
+                "login_ok": False,
+                "dashboard_status": f"error: {str(e)[:160]}",
+                "subjects_done": 0,
+                "answered": 0,
+            }
+        status = dict(status or {})
+        status["account"] = idx
+        status["user_masked"] = mask_user(user)
+        status["elapsed_sec"] = int(time.time() - t0)
+        try:
+            save_debug(page, "09_account_end")
+        except Exception:
+            pass
+        results.append(status)
+        print(
+            f"[{now_ist().strftime('%H:%M:%S')}] ===== {label} done in {status['elapsed_sec']}s | "
+            f"login_ok={status.get('login_ok')} | {status.get('dashboard_status')} | "
+            f"debug={DEBUG_PREFIX}*.png =====\n",
+            flush=True,
+        )
+
+    DEBUG_PREFIX = ""
+    ok_logins = sum(1 for r in results if r.get("login_ok"))
+    solved_accts = sum(1 for r in results if int(r.get("subjects_done") or 0) > 0)
+    print(
+        f"[ACCOUNTS] Finished {total} account(s): login_ok={ok_logins}/{total}, "
+        f"accounts_solved={solved_accts}/{total}, "
+        f"subjects={sum(int(r.get('subjects_done') or 0) for r in results)}, "
+        f"questions={sum(int(r.get('answered') or 0) for r in results)}",
+        flush=True,
+    )
+    if total > 1:
+        lines = [f"Geneo Multi-Account Summary ({total} accounts, login ok {ok_logins}/{total})"]
+        for r in results:
+            lines.append(
+                f"- Account {r.get('account')} ({r.get('user_masked')}): "
+                f"{'login OK' if r.get('login_ok') else 'login FAILED'} — {r.get('dashboard_status')}"
+            )
+        send_alert("\n".join(lines))
+    return results
 
 
 def main() -> None:
@@ -2470,6 +2804,14 @@ def main() -> None:
     verify = "--verify" in sys.argv
     supervised = "--supervised" in sys.argv
 
+    print(
+        f"[EFFORT] {'MAX' if MAX_EFFORT else 'standard'} | recheck passes {MIN_RECHECKS}-{MAX_RECHECKS} | "
+        f"primary cutoff={'disabled' if MAX_EFFORT else f'{PRIMARY_CUTOFF_SEC}s'} | "
+        f"rush mode={'disabled' if MAX_EFFORT else f'after {RUSH_THRESHOLD_SEC}s'} | "
+        f"accounts={len(GENEO_ACCOUNTS)} (limit {GENEO_MAX_ACCOUNTS})",
+        flush=True,
+    )
+
     ai_ok = True
     ai_info = "skipped"
     if verify:
@@ -2503,15 +2845,37 @@ def main() -> None:
             exit_code = 0
             if force or supervised or verify or in_active_window():
                 try:
-                    status = run_cycle(page, supervised=supervised, verify=verify)
+                    results = run_all_accounts(page, supervised=supervised, verify=verify)
+                    login_ok = bool(results) and all(bool(r.get("login_ok")) for r in results)
+                    ok_accts = sum(1 for r in results if r.get("login_ok"))
+                    dash_status = "; ".join(
+                        f"acct{r.get('account')}={r.get('dashboard_status', 'unknown')}" for r in results
+                    ) or "no accounts"
                     if verify:
-                        login_ok = bool(status and status.get("login_ok"))
-                        dash_status = status.get("dashboard_status", "unknown") if status else "unknown"
-                        print(f"[VERIFY] 2/3 Geneo Login & Cookie Modal: {'PASS' if login_ok else 'FAIL'}", flush=True)
-                        print(f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})", flush=True)
+                        for r in results:
+                            acct_ok = bool(r.get("login_ok"))
+                            print(
+                                f"[VERIFY] Account {r.get('account')}/{len(results)} Login & Cookie Modal: "
+                                f"{'PASS' if acct_ok else 'FAIL'}",
+                                flush=True,
+                            )
+                            print(
+                                f"[VERIFY] Account {r.get('account')}/{len(results)} Dashboard Check: "
+                                f"{'PASS' if acct_ok else 'FAIL'} ({r.get('dashboard_status', 'unknown')})",
+                                flush=True,
+                            )
+                        print(
+                            f"[VERIFY] 2/3 Geneo Login & Cookie Modal: {'PASS' if login_ok else 'FAIL'} "
+                            f"(accounts_ok={ok_accts}/{len(results)})",
+                            flush=True,
+                        )
+                        print(
+                            f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})",
+                            flush=True,
+                        )
                         if not (ai_ok and login_ok):
                             exit_code = 1
-                    elif status and not status.get("login_ok"):
+                    elif not login_ok:
                         exit_code = 1
                 except Exception as e:
                     save_debug(page, "99_error")
@@ -2528,7 +2892,7 @@ def main() -> None:
         while True:
             if in_active_window():
                 try:
-                    run_cycle(page, supervised=False)
+                    run_all_accounts(page, supervised=False)
                 except Exception as e:
                     save_debug(page, "99_error")
                     send_alert(f"Geneo Runner Error: {e}")
