@@ -3,6 +3,8 @@ name: Geneo Cloud Runner
 on:
   workflow_dispatch:
   schedule:
+    # 10:00 and 10:10 IST (04:30, 04:40 UTC): daily (Mon-Sun)
+    - cron: '30,40 4 * * *'
     # 11:00 and 11:15 IST (05:30, 05:45 UTC): two fires (Mon-Sat)
     - cron: '30,45 5 * * 1-6'
     # 11:30 AM - 1:00 PM IST (06:00 - 07:30 UTC): every 5 mins (peak, Mon-Sat)

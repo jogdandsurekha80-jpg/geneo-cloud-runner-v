@@ -349,7 +349,7 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 # Active solve windows (IST, minutes from midnight) — keep in sync with the cron schedule in
 # .github/workflows/geneo.yml. The grace period lets runs that GitHub scheduled slightly late still execute.
 SCHEDULE_DELAY_GRACE_MIN = 15
-WEEKDAY_WINDOW = (11 * 60, 14 * 60)          # Mon-Sat 11:00 - 14:00
+WEEKDAY_WINDOW = (10 * 60, 14 * 60)          # Mon-Sun 10:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
@@ -701,7 +701,7 @@ def in_active_window(now: datetime | None = None) -> bool:
     day = t.weekday()  # Mon=0 ... Sat=5, Sun=6
     mins = t.hour * 60 + t.minute
     grace = SCHEDULE_DELAY_GRACE_MIN
-    return day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1] + grace
+    return day <= 6 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1] + grace
 
 
 def daily_runs_guard() -> bool:
