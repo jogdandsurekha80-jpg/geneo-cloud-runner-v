@@ -295,6 +295,9 @@ AI_CROSS_PROVIDER_RECHECK = env_bool("AI_CROSS_PROVIDER_RECHECK", True)
 AI_REQUEST_TIMEOUT = env_int("AI_REQUEST_TIMEOUT", 90, minimum=10)
 AI_PROVIDER_COOLDOWN_SEC = env_int("AI_PROVIDER_COOLDOWN_SEC", 120, minimum=0)
 AI_MODEL_COOLDOWN_SEC = env_int("AI_MODEL_COOLDOWN_SEC", 120, minimum=0)
+# When every vision provider is down, retry the current question a few times, then stop the assessment
+# without clicking anything (never blind-answer a real exam).
+AI_UNAVAILABLE_MAX_RETRIES = env_int("AI_UNAVAILABLE_MAX_RETRIES", 3, minimum=1)
 
 DISABLED_PROVIDERS: dict[str, str] = {}
 PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
@@ -1647,7 +1650,7 @@ Return ONLY a single valid JSON object (not an array) with this exact schema:
 }
 Rules:
 - First think carefully in "reasoning" before choosing "answers".
-- Check the blue badge at top-left: "MCQ Single" -> type="mcq_single" (pick exactly 1 number); "MCQ Multiple" -> type="mcq_multi" (pick ALL correct numbers, e.g. ["1", "3"]).
+- Check the badge at top-left: "MCQ Single" -> type="mcq_single" (pick exactly 1 number); "MCQ Multiple" -> type="mcq_multi" (pick ALL correct numbers, e.g. ["1", "3"]); "True/False" -> type="true_false" (answers ["True"] or ["False"]).
 - Read boxed extracts, equations, units, signs, diagrams, and negations ("NOT", "incorrect", "except") very carefully.
 - Always return 1-based option NUMBERS ("1", "2", "3", "4") in "answers" for MCQs, matching the green circular badge beside each option.
 - Also copy the exact visible option text into "answer_texts" in the same order.
@@ -1713,6 +1716,32 @@ def _extract_confidence(parsed: dict) -> float:
         return 0.85
 
 
+def normalize_true_false_answer(answer, answer_text: str = "") -> str:
+    """Maps True/False answers (words, T/F, 1/2, A/B, yes/no) to 'true'/'false' ('' if unknown)."""
+    ans = str(answer or "").strip().lower()
+    txt = str(answer_text or "").strip().lower()
+    if re.search(r"\btrue\b", ans):
+        return "true"
+    if re.search(r"\bfalse\b", ans):
+        return "false"
+    # Bare option index/letter ("1"/"2"/"A"/"B") or "t"/"f": check the option text first for 1/2/A/B.
+    txt_true = bool(re.search(r"\btrue\b", txt))
+    txt_false = bool(re.search(r"\bfalse\b", txt))
+    if ans in ("1", "a"):
+        return "false" if (txt_false and not txt_true) else "true"
+    if ans in ("2", "b"):
+        return "true" if (txt_true and not txt_false) else "false"
+    if ans in ("t", "y", "yes", "correct", "right"):
+        return "true"
+    if ans in ("f", "n", "no", "0", "incorrect", "wrong"):
+        return "false"
+    if txt_true and not txt_false:
+        return "true"
+    if txt_false and not txt_true:
+        return "false"
+    return ""
+
+
 def _canonical_answer_key(parsed: dict, ui_type: str = "") -> tuple:
     qtype = (ui_type or parsed.get("type") or "mcq_single").strip().lower()
     raw_answers = parsed.get("answers") or []
@@ -1728,7 +1757,12 @@ def _canonical_answer_key(parsed: dict, ui_type: str = "") -> tuple:
     if qtype == "true_false":
         if not raw_answers:
             return ()
-        return (str(raw_answers[0]).strip().lower(),)
+        raw_texts = parsed.get("answer_texts") or []
+        if not isinstance(raw_texts, list):
+            raw_texts = [raw_texts]
+        txt = str(raw_texts[0]) if raw_texts else ""
+        norm = normalize_true_false_answer(str(raw_answers[0]), txt)
+        return (norm or str(raw_answers[0]).strip().lower(),)
     return tuple(re.sub(r"\s+", " ", str(a).strip().lower()) for a in raw_answers if str(a).strip())
 
 
@@ -1743,6 +1777,15 @@ class AIProviderError(Exception):
 
 class VisionIgnoredError(Exception):
     """The model replied that it did not receive/could not see the attached image (text-only model)."""
+
+
+class AIUnavailableError(RuntimeError):
+    """Every configured vision provider failed; the runner refuses to blind-answer and stops the solve."""
+
+    def __init__(self, message: str, answered: int = 0, modals_cleared: int = 0):
+        super().__init__(message)
+        self.answered = answered
+        self.modals_cleared = modals_cleared
 
 
 _MISSING_IMAGE_PATTERNS = (
@@ -2107,12 +2150,13 @@ def solve_current_screen(
         # One clean retry before ever falling back
         res1, mod1 = _call_vision_once(screenshot_bytes, RECHECK_PROMPT_2, prefer_fast=prefer_fast, temperature=0.0)
     if res1 is None:
+        # Never guess an option when every vision provider is down; callers must not click anything.
         return {
             "type": ui_type or "mcq_single",
-            "answers": ["1"],
+            "answers": [],
             "answer_texts": [],
-            "_verify_meta": {"checks": 0, "status": "api_fallback", "confidence": 0.0},
-        }, "fallback"
+            "_verify_meta": {"checks": 0, "status": "api_unavailable", "confidence": 0.0},
+        }, "unavailable"
 
     key1 = _canonical_answer_key(res1, ui_type)
     conf1 = _extract_confidence(res1)
@@ -2299,12 +2343,24 @@ def get_question_signature(page) -> str:
 
 
 def detect_ui_question_type(page) -> str:
-    """Reads Geneo's explicit blue question-type badge ('MCQ Single' / 'MCQ Multiple')."""
+    """Reads Geneo's explicit question-type badge ('MCQ Single' / 'MCQ Multiple' / 'True/False' / text types),
+    with a DOM fallback for the True/False option cards."""
     try:
-        if page.get_by_text(re.compile(r"^MCQ\s+Multiple$", re.I)).first.is_visible():
+        if _any_visible(page.get_by_text(re.compile(r"^MCQ\s+Multiple$", re.I))):
             return "mcq_multi"
-        if page.get_by_text(re.compile(r"^MCQ\s+Single$", re.I)).first.is_visible():
+        if _any_visible(page.get_by_text(re.compile(r"^MCQ\s+Single$", re.I))):
             return "mcq_single"
+        if _any_visible(page.get_by_text(re.compile(r"^True\s*/\s*False$", re.I))):
+            return "true_false"
+        if _any_visible(page.get_by_text(re.compile(
+            r"^(Fill\s+in\s+the\s+Blanks|Very\s+Short|Short|Long|Competency\s+Based)$", re.I
+        ))):
+            return "text"
+    except Exception:
+        pass
+    try:
+        if _any_visible(page.locator("[data-id='option_true']")) or _any_visible(page.locator("[data-id='option_false']")):
+            return "true_false"
     except Exception:
         pass
     return ""
@@ -2623,20 +2679,29 @@ def select_option(
 END_POPUP_TEXT_RE = re.compile(
     r"You\s+have\s+answered\s+all\s+the\s+questions|"
     r"Would\s+you\s+like\s+to\s+submit\s+the\s+test|"
-    r"Do\s+you\s+want\s+to\s+end\s+the\s+test",
+    r"Do\s+you\s+want\s+to\s+end\s+the\s+test|"
+    # When any question is unanswered (or on a resumed last question), Geneo's end dialog renders
+    # customComponent wHe ("You Have: Total / Answered / Not Answered ... Are you sure you want to end the test?")
+    # instead of popupText, so the old phrases never appear in the DOM.
+    r"Are\s+you\s+sure\s+you\s+want\s+to\s+end\s+the\s+test|"
+    r"You\s+Have:\s*Total",
     re.I,
 )
 
+_END_DIALOG_SELECTOR = "[role='dialog'], [role='alertdialog'], .MuiDialog-root, .MuiModal-root"
+_END_TEST_BUTTON_RE = re.compile(r"^end\s+test$", re.I)
 
-def select_true_false(page, raw_answer: str) -> bool:
-    """Selects True/False using Geneo's data-id buttons (option_true/option_false), with text fallback."""
+
+def select_true_false(page, raw_answer: str, answer_text: str = "") -> bool:
+    """Selects True/False using Geneo's data-id buttons (option_true/option_false), with text fallback.
+    Accepts true/false words, T/F, yes/no, 1/2, A/B (disambiguating 1/2/A/B with answer_text when given)."""
     tf_raw = str(raw_answer).strip()
-    tf_low = tf_raw.lower()
+    tf_norm = normalize_true_false_answer(tf_raw, answer_text)
     locs = []
-    if tf_low in ("true", "t", "1", "yes"):
+    if tf_norm == "true":
         locs.append(page.locator("[data-id='option_true']"))
         tf_rx = re.compile(r"^true$", re.I)
-    elif tf_low in ("false", "f", "0", "no"):
+    elif tf_norm == "false":
         locs.append(page.locator("[data-id='option_false']"))
         tf_rx = re.compile(r"^false$", re.I)
     else:
@@ -2648,17 +2713,26 @@ def select_true_false(page, raw_answer: str) -> bool:
 def is_end_popup_visible(page) -> bool:
     """Detects Geneo's end-of-assessment confirmation dialog without false-triggering on the header 'End Test'.
 
-    FA multi-subject exams (oYe) render a dialog with 'You have answered all the questions.' +
-    'Would you like to submit the test?' (or 'Do you want to end the test?') and buttons
-    button[data-id='delete_yes_button'] ('END TEST') / button[data-id='delete_no_button'] ('GO BACK TO TEST')."""
+    FA multi-subject exams (oYe) render a dialog with either the standard text ('You have answered all
+    the questions.' / 'Would you like to submit the test?' / 'Do you want to end the test?') or, when any
+    question is unanswered, the customComponent wHe summary ('You Have: Total / Answered / Not Answered ...
+    Are you sure you want to end the test?'). Both have buttons button[data-id='delete_yes_button']
+    ('END TEST') / button[data-id='delete_no_button'] ('GO BACK TO TEST' or 'REVIEW TEST')."""
     yes_btn = page.locator("button[data-id='delete_yes_button']")
-    if _any_visible(yes_btn):
-        try:
-            body = page.locator("body").inner_text()
-        except Exception:
-            body = ""
-        if END_POPUP_TEXT_RE.search(body):
+    try:
+        body = page.locator("body").inner_text()
+    except Exception:
+        body = ""
+    if END_POPUP_TEXT_RE.search(body):
+        if _any_visible(yes_btn):
             return True
+        # Fallback if data-id isn't rendered on the confirm button: visible dialog with an END TEST button
+        try:
+            dialogs = page.locator(_END_DIALOG_SELECTOR)
+            if _any_visible(dialogs.get_by_role("button", name=_END_TEST_BUTTON_RE)):
+                return True
+        except Exception:
+            pass
 
     # Legacy / regular-exam dialogs: visible Review + Submit controls, or a dialog containing Submit
     review_rx = re.compile(r"^(review\s+test|review\s+answers|review\s+assessment|review)$", re.I)
@@ -2666,7 +2740,7 @@ def is_end_popup_visible(page) -> bool:
     if _any_visible(page.get_by_text(review_rx)) and _any_visible(page.get_by_text(submit_rx)):
         return True
     try:
-        dialogs = page.locator("[role='dialog'], [role='alertdialog'], .MuiDialog-root, .MuiModal-root")
+        dialogs = page.locator(_END_DIALOG_SELECTOR)
         if dialogs.count() > 0 and _any_visible(dialogs.get_by_text(submit_rx)):
             return True
     except Exception:
@@ -2674,8 +2748,8 @@ def is_end_popup_visible(page) -> bool:
     return False
 
 
-def _wait_for_submitted_url(page, timeout_s: float = 15.0) -> bool:
-    """Polls briefly after clicking END TEST until Geneo navigates to /submitted-assessment."""
+def _wait_for_submitted_url(page, timeout_s: float = 30.0) -> bool:
+    """Polls after clicking END TEST until Geneo finishes the submit call and navigates to /submitted-assessment."""
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if is_submitted_url(page):
@@ -2704,12 +2778,19 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
             return True
 
     # Geneo FA multi-subject end dialog: click the green END TEST confirm button (data-id="delete_yes_button").
-    # The page header also has an 'End Test' button, so target the dialog button's data-id explicitly.
+    # The page header also has an 'End Test' button, so target the dialog button's data-id explicitly,
+    # falling back to an END TEST button scoped inside a dialog if the data-id attribute is absent.
     fa_yes = page.locator("button[data-id='delete_yes_button']")
-    if _any_visible(fa_yes):
-        if click_first_visible([fa_yes], use_last=True, require_enabled=False):
+    fa_candidates = [fa_yes]
+    try:
+        dialogs = page.locator(_END_DIALOG_SELECTOR)
+        fa_candidates.append(dialogs.get_by_role("button", name=_END_TEST_BUTTON_RE))
+    except Exception:
+        pass
+    if any(_any_visible(loc) for loc in fa_candidates):
+        if click_first_visible(fa_candidates, use_last=True, require_enabled=False):
             print("[SUBMIT] Clicked END TEST on the confirmation dialog; waiting for submission page...", flush=True)
-            submitted = _wait_for_submitted_url(page, timeout_s=15.0)
+            submitted = _wait_for_submitted_url(page, timeout_s=30.0)
             save_debug(page, "03_after_submit")
             dump_dom(page, "03_after_submit")
             print(
@@ -2762,6 +2843,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
     stuck_streak = 0
     verified_2pass = 0
     verified_3pass = 0
+    ai_unavailable_attempts = 0
     last_solved_sig = ""
     cached_decision = None
     base_delay = max(0.4, min(2.0, (720 / max(total_q_hint, 1)) - 4.0))
@@ -2775,7 +2857,8 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
         if dismiss_blocking_modal(page):
             modals_cleared += 1
 
-        if answered >= 1 and try_submit_popup(page, force_any_submit=False, supervised=supervised):
+        # Check the end dialog on EVERY pass (including a resumed exam already showing it before any answer).
+        if try_submit_popup(page, force_any_submit=False, supervised=supervised):
             break
 
         # Hard cutoff at the configured budget -> click End Test / END TEST so chosen answers are submitted
@@ -2816,22 +2899,47 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
             result, used_model = solve_current_screen(png, use_primary=use_primary, fast_mode=fast_mode, ui_type=ui_type)
             qtype = ui_type or result.get("type", "mcq_single")
             vmeta = result.get("_verify_meta") or {"checks": 1, "status": "1pass", "confidence": 0.0}
-            if vmeta.get("checks", 0) >= 3:
-                verified_3pass += 1
-            elif vmeta.get("checks", 0) == 2:
-                verified_2pass += 1
-            raw_answers = result.get("answers") or ["1"]
+            raw_answers = result.get("answers") or []
             raw_texts = result.get("answer_texts") or []
 
             # Deduplicate answers so MCQ Multiple never clicks the same checkbox twice
             answers, answer_texts = [], []
             seen_toks = set()
             for i, a in enumerate(raw_answers):
+                if not str(a).strip():
+                    continue
                 tok = normalize_option_token(a)[0] if qtype in ("mcq_single", "mcq_multi") else str(a).strip()
                 if tok not in seen_toks:
                     seen_toks.add(tok)
                     answers.append(str(a))
                     answer_texts.append(str(raw_texts[i]).strip() if i < len(raw_texts) else "")
+
+            if not answers or vmeta.get("status") == "api_unavailable":
+                # All vision providers are down/failed: NEVER blind-click an option on a real exam.
+                # Retry a limited number of times with a short backoff, then stop the solve unsubmitted.
+                ai_unavailable_attempts += 1
+                mm, ss = divmod(int(time.time() - start_ts), 60)
+                print(
+                    f"[AI UNAVAILABLE] {mm:02d}:{ss:02d} No vision provider returned an answer "
+                    f"(attempt {ai_unavailable_attempts}/{AI_UNAVAILABLE_MAX_RETRIES}); refusing to guess.",
+                    flush=True,
+                )
+                if ai_unavailable_attempts >= AI_UNAVAILABLE_MAX_RETRIES:
+                    save_debug(page, "98_ai_unavailable")
+                    dump_dom(page, "98_ai_unavailable")
+                    raise AIUnavailableError(
+                        f"all vision providers unavailable after {ai_unavailable_attempts} attempts; "
+                        "stopped without clicking or submitting",
+                        answered=answered,
+                        modals_cleared=modals_cleared,
+                    )
+                page.wait_for_timeout(2000 * ai_unavailable_attempts)
+                continue
+            ai_unavailable_attempts = 0
+            if vmeta.get("checks", 0) >= 3:
+                verified_3pass += 1
+            elif vmeta.get("checks", 0) == 2:
+                verified_2pass += 1
 
             last_solved_sig = before_sig
             cached_decision = (qtype, answers, answer_texts, used_model, vmeta)
@@ -2871,7 +2979,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                     acted = True
                 page.wait_for_timeout(280)
         elif qtype == "true_false":
-            acted = select_true_false(page, answers[0])
+            acted = select_true_false(page, answers[0], answer_texts[0] if answer_texts else "")
         else:
             box = page.locator("textarea, input[type='text']").first
             if box.is_visible():
@@ -3167,6 +3275,7 @@ def run_cycle(
     total_answered = 0
     total_modals = 0
     subjects_done = 0
+    ai_unavailable_reason = ""
 
     while (time.time() - start_ts) < HARD_LIMIT_SEC:
         dismiss_blocking_modal(page)
@@ -3183,7 +3292,17 @@ def run_cycle(
         page.wait_for_timeout(2500)
         dismiss_blocking_modal(page)
 
-        ans, mods = solve_active_subject(page, start_ts, total_q_hint, supervised=supervised)
+        try:
+            ans, mods = solve_active_subject(page, start_ts, total_q_hint, supervised=supervised)
+        except AIUnavailableError as e:
+            # No vision provider available: stop this assessment/cycle instead of re-entering it blindly.
+            total_answered += getattr(e, "answered", 0)
+            total_modals += getattr(e, "modals_cleared", 0)
+            ai_unavailable_reason = str(e)
+            print(f"[{now_ist().strftime('%H:%M:%S')}] [AI UNAVAILABLE] Stopping cycle: {ai_unavailable_reason}", flush=True)
+            save_debug(page, "98_ai_unavailable")
+            dump_dom(page, "98_ai_unavailable")
+            break
         total_answered += ans
         total_modals += mods
         subjects_done += 1
@@ -3195,6 +3314,20 @@ def run_cycle(
             break
 
         return_to_subject_list(page, card_url)
+
+    if ai_unavailable_reason:
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Opened '{label}' card but stopped: {ai_unavailable_reason}", flush=True)
+        send_alert(
+            f"Geneo AI Unavailable — stopped without blind-answering or submitting\n"
+            f"- Questions answered before stop: {total_answered}\n"
+            f"- Reason: {ai_unavailable_reason}"
+        )
+        return {
+            "login_ok": True,
+            "dashboard_status": f"ai unavailable (no blind answers): {ai_unavailable_reason}",
+            "subjects_done": 0,
+            "answered": total_answered,
+        }
 
     if subjects_done == 0:
         print(f"[{now_ist().strftime('%H:%M:%S')}] Opened '{label}' card but no START TEST / RESUME TEST buttons were active.", flush=True)
@@ -3402,7 +3535,17 @@ def main() -> None:
                             f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})",
                             flush=True,
                         )
-                        if not (ai_ok and login_ok):
+                        ai_runtime_down = any(
+                            str(r.get("dashboard_status", "")).lower().startswith("ai unavailable")
+                            for r in results
+                        )
+                        if ai_runtime_down:
+                            print(
+                                "[VERIFY] AI providers became unavailable during the run — "
+                                "stopped without blind-answering (see 98_ai_unavailable screenshots).",
+                                flush=True,
+                            )
+                        if not (ai_ok and login_ok) or ai_runtime_down:
                             exit_code = 1
                     elif not login_ok:
                         exit_code = 1

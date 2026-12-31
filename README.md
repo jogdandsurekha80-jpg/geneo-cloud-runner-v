@@ -48,7 +48,9 @@ Geneo's active assessments (`/fa-active-assessment`) run with fullscreen proctor
   - `Kindly Use Fullscreen Mode` -> `ENTER FULLSCREEN MODE`
   - `The allotted time for the assessment has ended.` -> `Ok` (returns to `/home`)
 - **Answers are selected by Geneo's `data-id="option_1"..."option_5"` option cards** (and `option_true`/`option_false` for True/False), so badge images or math in the question stem cannot break the click.
-- **End of test:** Geneo shows "You have answered all the questions." / "Do you want to end the test?" with `END TEST` (`button[data-id='delete_yes_button']`). The runner clicks `END TEST`, waits for `/submitted-assessment?assessmentId=...`, and stops instead of re-counting the same multi-subject assessment.
+- **True/False questions** are detected from the `True/False` badge (or the `option_true`/`option_false` cards when the badge is missing) and never mixed up with single-choice MCQs. Answers such as `True`/`False`, `T`/`F`, `1`/`2`, `A`/`B`, `yes`/`no` are normalized so cross-check passes agree (`True` == `1`, `False` == `2`) and the right card is clicked.
+- **End of test:** Geneo shows "You have answered all the questions." / "Do you want to end the test?" with `END TEST` (`button[data-id='delete_yes_button']`). If any question was skipped/unanswered, Geneo replaces that text with its "You Have: Total / Answered / Not Answered ... Are you sure you want to end the test?" summary; the runner recognizes both variants, clicks `END TEST` (or the dialog-scoped `END TEST` button if the `data-id` attribute is absent), waits up to 30s for `/submitted-assessment?assessmentId=...`, and stops instead of re-counting the same multi-subject assessment.
+- **AI outage safeguard:** if every configured vision provider fails (HTTP 429/503, text-only replies, etc.) the runner retries the current question a few times (`AI_UNAVAILABLE_MAX_RETRIES`, default 3) and then stops the assessment **without clicking any option or submitting**. It never blind-answers a real exam with placeholder options.
 - **Important:** while a run is solving, **log out of Geneo on your phone and any other browser**. Geneo records other active sessions as proctoring violations (`multipleSessions`) in its proctoring log even when the popup is dismissed.
 
 ## Supported AI Providers
@@ -158,18 +160,21 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 | `AI_REQUEST_TIMEOUT` | `90` | Per-request timeout in seconds |
 | `AI_PROVIDER_COOLDOWN_SEC` | `120` | Provider cooldown after 5xx/network errors |
 | `AI_MODEL_COOLDOWN_SEC` | `120` | Model cooldown after 429/bad responses |
+| `AI_UNAVAILABLE_MAX_RETRIES` | `3` | Attempts per question when all vision providers are down before stopping without clicking/submitting |
 
 Every configured provider stays in the chain even if it is not listed in `AI_PROVIDER_ORDER`; unlisted providers are appended as extra fallbacks.
 
 ## Unattended / Scheduled Runs
 
-The workflow runs automatically using the cron schedule in `.github/workflows/geneo.yml` (all times **IST**, via `timezone: Asia/Kolkata`):
+The workflow runs automatically using plain **UTC** cron entries in `.github/workflows/geneo.yml` (IST = UTC+5:30):
 
-- **Mon-Sat 11:30-15:00 IST** — every 10-15 minutes
-- **Sat 18:00-19:00 IST** — every 10-15 minutes
-- **Sun 13:00-14:00 IST** — every 10-15 minutes
+- **Mon-Sat 11:30-15:00 IST** (06:00-09:30 UTC) — every 10-15 minutes
+- **Sat 18:00-19:00 IST** (12:30-13:30 UTC) — every 10-15 minutes
+- **Sun 13:00-14:00 IST** (07:30-08:30 UTC) — every 10-15 minutes
 
-Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
+Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those IST windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
+
+> **GitHub cron reliability:** on a brand-new repository GitHub can delay or defer `schedule` ticks by hours while its scheduler warms up (check with `GET /repos/{owner}/{repo}/actions/workflows/geneo.yml/runs?event=schedule`). Until schedule runs appear reliably, trigger runs with **Actions -> Geneo Cloud Runner -> Run workflow** or the mobile `/run` command, or point an external cron service (e.g. cron-job.org) at the GitHub `workflow_dispatch` API for this workflow during the IST windows. Public repositories have free standard-runner minutes, so extra dispatch runs are not billed.
 
 Each triggered run works through the accounts in `GENEO_ACCOUNTS` up to `GENEO_MAX_ACCOUNTS` (default 5), in order. Each account can spend up to `GENEO_EXAM_BUDGET_MIN` (default 50) minutes on its assessment, so the workflow job timeout is **300 minutes**; the runner moves to the next account as soon as an assessment is submitted. If you set `GENEO_MAX_ACCOUNTS` much higher than about 5 or raise the budget, raise `timeout-minutes` in `.github/workflows/geneo.yml` (GitHub's maximum is 360). Runs are serialized by the `geneo-single-run` concurrency group. Debug screenshots for every account are uploaded as the `debug-artifacts` artifact (`acct01_*.png`, `acct02_*.png`, ...).
 
