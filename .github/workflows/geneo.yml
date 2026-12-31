@@ -39,9 +39,10 @@ concurrency:
 jobs:
   check-and-solve:
     runs-on: ubuntu-latest
-    # Each account can take up to ~15 min (assessment cap) + login/switch time. Default GENEO_MAX_ACCOUNTS=5
-    # fits easily; raise this if you configure many more accounts.
-    timeout-minutes: 180
+    # Geneo pre-board assessments can run up to 60 min and max-effort solving needs more than the old 15 min.
+    # Default per-account budget is 50 min (GENEO_EXAM_BUDGET_MIN); with GENEO_MAX_ACCOUNTS=5 that fits in 300 min.
+    # Raise this (GitHub's maximum is 360) if you configure many more accounts or a larger budget.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +85,7 @@ jobs:
           GENEO_MIN_RECHECKS: ${{ vars.GENEO_MIN_RECHECKS }}
           GENEO_MAX_RECHECKS: ${{ vars.GENEO_MAX_RECHECKS }}
           GENEO_SURE_CONFIDENCE: ${{ vars.GENEO_SURE_CONFIDENCE }}
+          GENEO_EXAM_BUDGET_MIN: ${{ vars.GENEO_EXAM_BUDGET_MIN }}
           # AI router: configure ANY one or more providers below (at least one required; empty = off)
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_KEYS: ${{ secrets.GEMINI_KEYS }}

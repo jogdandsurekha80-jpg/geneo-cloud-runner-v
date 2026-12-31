@@ -321,7 +321,10 @@ SUNDAY_WINDOW = (13 * 60, 14 * 60)                # Sun 13:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
-HARD_LIMIT_SEC = 870      # 14:30 -> force submit (< 15:00 total)
+# Per-account assessment budget before force-submitting (minutes). Geneo's pre-board assessments can
+# run for up to 60 minutes, so max-effort solving needs far more than the old 15-minute cap.
+HARD_LIMIT_MIN = env_int("GENEO_EXAM_BUDGET_MIN", 50, minimum=5)
+HARD_LIMIT_SEC = HARD_LIMIT_MIN * 60
 MAX_DAILY_RUNS = int(os.environ.get("MAX_DAILY_RUNS", "55") or "55")  # free-tier minutes guard
 # Max-effort mode (default ON): never take the rush/downgrade shortcuts. Every question gets the full
 # multi-pass verification with the strongest models, and non-unanimous checks get a 4th tie-breaker pass.
@@ -818,6 +821,21 @@ def is_element_enabled(el) -> bool:
         return True
 
 
+def _any_visible(loc) -> bool:
+    """True when the locator has at least one visible match (case-insensitive matching is the caller's job)."""
+    try:
+        cnt = loc.count()
+    except Exception:
+        return False
+    for i in range(cnt):
+        try:
+            if loc.nth(i).is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def click_first_visible(locators, use_last: bool = False, require_enabled: bool = True) -> bool:
     for loc in locators:
         try:
@@ -867,6 +885,23 @@ def is_loading_overlay_visible(page) -> bool:
 
 
 # ---------------- AUTH, FULLSCREEN & MODALS ----------------
+def clear_proctoring_session_key(page) -> None:
+    """Clears Geneo's client-side 'proctoring_session' marker before clicking START/RESUME TEST.
+
+    Geneo's proctoring hook stores {sessionId, tabId, timestamp} in localStorage['proctoring_session']
+    and raises the 'Multiple Sessions Detected' popup whenever it mounts while the stored tabId belongs
+    to an earlier tab/session. Removing it right before the exam opens avoids stale-marker false alarms."""
+    try:
+        had_key = page.evaluate(
+            "() => { try { const k = 'proctoring_session'; const had = !!localStorage.getItem(k); "
+            "localStorage.removeItem(k); return had; } catch (e) { return false; } }"
+        )
+        if had_key:
+            print("[PROCTOR] Cleared stale localStorage['proctoring_session'] before starting test.", flush=True)
+    except Exception:
+        pass
+
+
 def ensure_fullscreen_modal_cleared(page) -> bool:
     """Clicks 'ENTER FULLSCREEN MODE' (trusted gesture) whenever Geneo's fullscreen modal appears."""
     fs_rx = re.compile(r"enter\s+fullscreen\s+mode|return\s+to\s+fullscreen|go\s+fullscreen", re.I)
@@ -1497,9 +1532,36 @@ def wait_for_assessments_loaded(page, timeout_s: float = 25.0) -> str:
     return last_text
 
 
+# Geneo proctoring popups (vHe in Geneo's bundle). They are MUI dialogs with MuiDialog-*/MuiModal-*
+# classes, so the old lowercase [class*='modal'] selector missed them. Detect by the visible popup
+# title text and dismiss by exact button label; none of these buttons submits the test.
+PROCTORING_POPUPS = (
+    (
+        re.compile(r"Multiple\s+Sessions\s+Detected", re.I),
+        re.compile(r"^(ok|okay)$", re.I),
+        "Multiple Sessions Detected",
+    ),
+    (
+        re.compile(r"Avoid\s+Switching\s+Tabs", re.I),
+        re.compile(r"^(ok,?\s*i\s+understand|i\s+understand)$", re.I),
+        "Avoid Switching Tabs",
+    ),
+    (
+        re.compile(r"Idle\s+for\s+Too\s+Long", re.I),
+        re.compile(r"^(continue|ok|okay)$", re.I),
+        "Idle for Too Long",
+    ),
+    (
+        re.compile(r"The\s+allotted\s+time\s+for\s+the\s+assessment\s+has\s+ended", re.I),
+        re.compile(r"^(ok|okay)$", re.I),
+        "Assessment time ended",
+    ),
+)
+
+
 def dismiss_blocking_modal(page) -> bool:
     """Clears Fullscreen warning or blocking popups WITHOUT ever pressing Escape (which breaks fullscreen)
-    and without ever clicking End Test / Exit."""
+    and without ever clicking End Test / Submit / Exit."""
     if ensure_fullscreen_modal_cleared(page):
         return True
 
@@ -1512,16 +1574,64 @@ def dismiss_blocking_modal(page) -> bool:
     except Exception:
         pass
 
-    safe_labels = re.compile(r"^(ok|okay|continue|got it|i understand|dismiss)$", re.I)
-    modal_root = page.locator("[role='dialog'], .modal, [class*='modal'], [class*='popup'], [class*='dialog']")
-    if modal_root.count() > 0:
+    # Geneo proctoring dialogs:
+    #   'Multiple Sessions Detected' (OK) / 'Avoid Switching Tabs' (OK, I UNDERSTAND) /
+    #   'Idle for Too Long' (CONTINUE) / 'The allotted time for the assessment has ended.' (Ok -> /home)
+    try:
+        body_text = page.locator("body").inner_text()
+    except Exception:
+        body_text = ""
+    for title_rx, button_rx, label in PROCTORING_POPUPS:
+        if not title_rx.search(body_text):
+            continue
         if click_first_visible([
-            modal_root.get_by_role("button", name=safe_labels),
-            modal_root.get_by_text(safe_labels),
-        ], use_last=True):
+            page.get_by_role("button", name=button_rx),
+            page.get_by_text(button_rx),
+        ], use_last=True, require_enabled=False):
+            print(f"[MODAL] Dismissed proctoring popup: {label}", flush=True)
+            page.wait_for_timeout(400)
+            return True
+
+    # Never touch the end-of-test confirmation dialog here (try_submit_popup owns it).
+    try:
+        if is_end_popup_visible(page):
+            return False
+    except Exception:
+        pass
+
+    # Generic MUI/ARIA dialog fallback (MUI uses MuiDialog-* / MuiModal-root classes)
+    dialogs = page.locator("[role='dialog'], [role='alertdialog'], .MuiDialog-root, .MuiModal-root")
+    try:
+        has_dialog = dialogs.count() > 0
+    except Exception:
+        has_dialog = False
+    if has_dialog:
+        safe_labels = re.compile(r"^(ok|okay|continue|got it|i understand|ok,?\s*i\s+understand|dismiss)$", re.I)
+        if click_first_visible([
+            dialogs.get_by_role("button", name=safe_labels),
+            dialogs.get_by_text(safe_labels),
+        ], use_last=True, require_enabled=False):
             page.wait_for_timeout(400)
             return True
     return False
+
+
+def is_submitted_url(page) -> bool:
+    """True once Geneo has navigated to its post-submission result page."""
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    return any(p in url for p in ("/submitted-assessment", "/completed-assessment", "/submitted-homework"))
+
+
+def is_exam_finished_url(page) -> bool:
+    """True when Geneo has left the question screen after submitting/finishing a subject or assessment."""
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    return "/start-exam" in url or is_submitted_url(page)
 
 
 # ---------------- STATELESS VISION SOLVER (2-3x RECHECK CONSENSUS) ----------------
@@ -2207,7 +2317,7 @@ def wait_for_question_ready(page, timeout_ms: int = 16000) -> bool:
         dismiss_blocking_modal(page)
         if is_end_popup_visible(page):
             return True
-        if "/start-exam" in page.url.lower():
+        if is_exam_finished_url(page):
             return False
         if is_loading_overlay_visible(page):
             page.wait_for_timeout(350)
@@ -2429,7 +2539,8 @@ def select_option(
     supervised: bool = False,
     retry_attempt: int = 0,
 ) -> bool:
-    """Selects an option cleanly using aligned vertical badge coordinates (math-proof) or checkbox index."""
+    """Selects an option cleanly: checkbox index / Geneo's data-id option cards first, then aligned
+    vertical badge coordinates (math-proof) and finally text/DOM locators."""
     num_label, letter_label = normalize_option_token(raw_ans)
 
     if is_multi:
@@ -2452,7 +2563,28 @@ def select_option(
             except Exception:
                 pass
 
-    # Primary math-proof path: aligned vertical badge column (1, 2, 3, 4) in left pane
+    # Primary for this exam UI: Geneo marks each option card with data-id="option_1".."option_5"
+    # (text and image options alike), so clicks work even when badges are images or options use math.
+    try:
+        opt_loc = page.locator(f"[data-id='option_{num_label}']")
+        cnt = opt_loc.count()
+        for idx in range(min(cnt, 4)):
+            el = opt_loc.nth(idx)
+            try:
+                if not el.is_visible():
+                    continue
+                el.scroll_into_view_if_needed()
+                if supervised:
+                    highlight_element(el)
+                    page.wait_for_timeout(200)
+                el.click(timeout=4000)
+                return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # Secondary math-proof path: aligned vertical badge column (1, 2, 3, 4) in left pane
     col = find_option_badge_column(page)
     badge_info = col.get(num_label) or col.get(letter_label)
     if badge_info is not None:
@@ -2488,26 +2620,71 @@ def select_option(
             return False
 
 
+END_POPUP_TEXT_RE = re.compile(
+    r"You\s+have\s+answered\s+all\s+the\s+questions|"
+    r"Would\s+you\s+like\s+to\s+submit\s+the\s+test|"
+    r"Do\s+you\s+want\s+to\s+end\s+the\s+test",
+    re.I,
+)
+
+
+def select_true_false(page, raw_answer: str) -> bool:
+    """Selects True/False using Geneo's data-id buttons (option_true/option_false), with text fallback."""
+    tf_raw = str(raw_answer).strip()
+    tf_low = tf_raw.lower()
+    locs = []
+    if tf_low in ("true", "t", "1", "yes"):
+        locs.append(page.locator("[data-id='option_true']"))
+        tf_rx = re.compile(r"^true$", re.I)
+    elif tf_low in ("false", "f", "0", "no"):
+        locs.append(page.locator("[data-id='option_false']"))
+        tf_rx = re.compile(r"^false$", re.I)
+    else:
+        tf_rx = re.compile(rf"^{re.escape(tf_raw)}$", re.I)
+    locs.append(page.get_by_text(tf_rx))
+    return click_first_visible(locs, use_last=False, require_enabled=False)
+
+
 def is_end_popup_visible(page) -> bool:
-    """Detects Geneo's end-of-subject/assessment dialog without false-triggering on top-right 'End Test'."""
-    review_btn = page.get_by_text(re.compile(r"^(review\s+test|review\s+answers|review\s+assessment|review)$", re.I)).last
-    submit_btn = page.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)).last
+    """Detects Geneo's end-of-assessment confirmation dialog without false-triggering on the header 'End Test'.
+
+    FA multi-subject exams (oYe) render a dialog with 'You have answered all the questions.' +
+    'Would you like to submit the test?' (or 'Do you want to end the test?') and buttons
+    button[data-id='delete_yes_button'] ('END TEST') / button[data-id='delete_no_button'] ('GO BACK TO TEST')."""
+    yes_btn = page.locator("button[data-id='delete_yes_button']")
+    if _any_visible(yes_btn):
+        try:
+            body = page.locator("body").inner_text()
+        except Exception:
+            body = ""
+        if END_POPUP_TEXT_RE.search(body):
+            return True
+
+    # Legacy / regular-exam dialogs: visible Review + Submit controls, or a dialog containing Submit
+    review_rx = re.compile(r"^(review\s+test|review\s+answers|review\s+assessment|review)$", re.I)
+    submit_rx = re.compile(r"^submit(\s+test)?$", re.I)
+    if _any_visible(page.get_by_text(review_rx)) and _any_visible(page.get_by_text(submit_rx)):
+        return True
     try:
-        if review_btn.is_visible() and submit_btn.is_visible():
+        dialogs = page.locator("[role='dialog'], [role='alertdialog'], .MuiDialog-root, .MuiModal-root")
+        if dialogs.count() > 0 and _any_visible(dialogs.get_by_text(submit_rx)):
             return True
     except Exception:
         pass
-
-    # Also detect any real modal dialog containing a Submit button
-    try:
-        modal = page.locator("[role='dialog'], .modal, [class*='modal'], [class*='popup']")
-        if modal.count() > 0:
-            sub = modal.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)).last
-            if sub.is_visible():
-                return True
-    except Exception:
-        pass
     return False
+
+
+def _wait_for_submitted_url(page, timeout_s: float = 15.0) -> bool:
+    """Polls briefly after clicking END TEST until Geneo navigates to /submitted-assessment."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if is_submitted_url(page):
+            return True
+        try:
+            page.wait_for_timeout(350)
+        except Exception:
+            time.sleep(0.35)
+    return is_submitted_url(page)
 
 
 def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = False) -> bool:
@@ -2517,7 +2694,7 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
     save_debug(page, "03_end_popup")
     dump_dom(page, "03_end_popup")
     if not force_any_submit:
-        print("[SUBMIT] All answers rechecked (2-3x). Finalizing submission dialog...", flush=True)
+        print("[SUBMIT] End-of-test dialog detected; submitting assessment...", flush=True)
         page.wait_for_timeout(800)
     if supervised:
         ans = input("[SUPERVISED] End dialog detected. Submit now? [Y/n]: ").strip().lower()
@@ -2526,6 +2703,23 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
             print("[SUPERVISED] Submit skipped by user.", flush=True)
             return True
 
+    # Geneo FA multi-subject end dialog: click the green END TEST confirm button (data-id="delete_yes_button").
+    # The page header also has an 'End Test' button, so target the dialog button's data-id explicitly.
+    fa_yes = page.locator("button[data-id='delete_yes_button']")
+    if _any_visible(fa_yes):
+        if click_first_visible([fa_yes], use_last=True, require_enabled=False):
+            print("[SUBMIT] Clicked END TEST on the confirmation dialog; waiting for submission page...", flush=True)
+            submitted = _wait_for_submitted_url(page, timeout_s=15.0)
+            save_debug(page, "03_after_submit")
+            dump_dom(page, "03_after_submit")
+            print(
+                f"[SUBMIT] {'Assessment submitted' if submitted else 'Submission page not reached yet'} "
+                f"(url={getattr(page, 'url', '?')}).",
+                flush=True,
+            )
+            return True
+
+    # Legacy / regular-exam submit dialog
     clicked = click_first_visible([
         page.get_by_role("button", name=re.compile(r"^submit(\s+test)?$", re.I)),
         page.get_by_text(re.compile(r"^submit(\s+test)?$", re.I)),
@@ -2537,15 +2731,16 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
             page.get_by_role("button", name=re.compile(r"^(yes|confirm|submit|ok)$", re.I)),
             page.get_by_text(re.compile(r"^(yes|confirm|submit|ok)$", re.I)),
         ], use_last=True, require_enabled=False)
-        page.wait_for_timeout(2500)
+        _wait_for_submitted_url(page, timeout_s=8.0)
         save_debug(page, "03_after_submit")
         return True
     return False
 
 
 def return_to_subject_list(page, card_url: str) -> None:
-    """Returns to /fa/start-exam?assessmentId=... so the next START TEST / RESUME TEST runs."""
-    if "/start-exam" not in page.url.lower():
+    """Returns to the assessment cover page (/start-exam or /fa-start-cover) so the next START/RESUME TEST runs."""
+    url_l = (getattr(page, "url", "") or "").lower()
+    if "/start-exam" not in url_l and "/fa-start-cover" not in url_l:
         click_first_visible([
             page.get_by_role("button", name=re.compile(r"^(back|go back|done|close|continue|view assessment)$", re.I)),
             page.get_by_text(re.compile(r"^(back|go back|done|view assessment)$", re.I)),
@@ -2583,7 +2778,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
         if answered >= 1 and try_submit_popup(page, force_any_submit=False, supervised=supervised):
             break
 
-        # Hard cutoff at 14:30 -> click End Test / Submit
+        # Hard cutoff at the configured budget -> click End Test / END TEST so chosen answers are submitted
         if elapsed >= HARD_LIMIT_SEC:
             if not try_submit_popup(page, force_any_submit=True, supervised=supervised):
                 if click_first_visible([
@@ -2676,8 +2871,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                     acted = True
                 page.wait_for_timeout(280)
         elif qtype == "true_false":
-            tf = str(answers[0]).strip()
-            acted = click_first_visible([page.get_by_text(re.compile(rf"^{re.escape(tf)}$", re.I))], use_last=False, require_enabled=False)
+            acted = select_true_false(page, answers[0])
         else:
             box = page.locator("textarea, input[type='text']").first
             if box.is_visible():
@@ -2708,7 +2902,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                 submitted = True
                 advanced = True
                 break
-            if "/start-exam" in page.url.lower():
+            if is_exam_finished_url(page):
                 submitted = True
                 advanced = True
                 break
@@ -2719,7 +2913,7 @@ def solve_active_subject(page, start_ts: float, total_q_hint: int, supervised: b
                 advanced = True
                 break
 
-        if submitted or try_submit_popup(page, force_any_submit=False, supervised=supervised) or "/start-exam" in page.url.lower():
+        if submitted or is_exam_finished_url(page) or try_submit_popup(page, force_any_submit=False, supervised=supervised):
             break
 
         if not advanced:
@@ -2976,6 +3170,9 @@ def run_cycle(
 
     while (time.time() - start_ts) < HARD_LIMIT_SEC:
         dismiss_blocking_modal(page)
+        # Drop any stale Geneo proctoring tab marker before START/RESUME TEST so its multi-session hook
+        # starts clean (avoids the 'Multiple Sessions Detected' popup over Q1).
+        clear_proctoring_session_key(page)
         clicked_subj = click_first_visible([
             page.get_by_role("button", name=subj_rx),
             page.get_by_text(subj_rx),
@@ -2991,6 +3188,12 @@ def run_cycle(
         total_modals += mods
         subjects_done += 1
 
+        if is_submitted_url(page):
+            # One multi-subject FA assessment is now fully submitted; do not re-enter its subject loop.
+            print(f"[{now_ist().strftime('%H:%M:%S')}] Assessment submitted — {page.url}", flush=True)
+            save_debug(page, "03_submitted")
+            break
+
         return_to_subject_list(page, card_url)
 
     if subjects_done == 0:
@@ -3001,12 +3204,13 @@ def run_cycle(
 
     elapsed_sec = int(time.time() - start_ts)
     mm, ss = divmod(elapsed_sec, 60)
+    cap_mm, cap_ss = divmod(HARD_LIMIT_SEC, 60)
     acct_note = f"\n- Account batch slot: {DEBUG_PREFIX.rstrip('_')}" if DEBUG_PREFIX else ""
     send_alert(
         f"Geneo Auto-Run Complete\n"
         f"- Subjects Submitted: {subjects_done}\n"
         f"- Questions Processed: {total_answered}\n"
-        f"- Total Time: {mm:02d}:{ss:02d} (Cap: 15:00)\n"
+        f"- Total Time: {mm:02d}:{ss:02d} (Cap: {cap_mm:02d}:{cap_ss:02d})\n"
         f"- Modals Cleared: {total_modals}"
         f"{acct_note}"
     )
@@ -3132,6 +3336,7 @@ def main() -> None:
         f"[EFFORT] {'MAX' if MAX_EFFORT else 'standard'} | recheck passes {MIN_RECHECKS}-{MAX_RECHECKS} | "
         f"primary cutoff={'disabled' if MAX_EFFORT else f'{PRIMARY_CUTOFF_SEC}s'} | "
         f"rush mode={'disabled' if MAX_EFFORT else f'after {RUSH_THRESHOLD_SEC}s'} | "
+        f"assessment budget={HARD_LIMIT_MIN}m | "
         f"accounts={len(GENEO_ACCOUNTS)} (limit {GENEO_MAX_ACCOUNTS})",
         flush=True,
     )

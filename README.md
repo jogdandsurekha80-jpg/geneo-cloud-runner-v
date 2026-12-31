@@ -36,6 +36,21 @@ Set the repository variable `GENEO_MAX_ACCOUNTS` (default **5**) to choose how m
 
 Never put passwords in repository Variables (they are visible on a public repo); `GENEO_ACCOUNTS` must be a **Secret**. Full Geneo IDs and passwords are never printed in logs or alerts — logs show masked IDs such as `st***m` and `acct01` batch slots instead.
 
+### Proctoring, popups, and submitting an assessment
+
+Geneo's active assessments (`/fa-active-assessment`) run with fullscreen proctoring and can block the page with popups. The runner handles them automatically:
+
+- **Before clicking START/RESUME TEST**, it clears any stale `localStorage['proctoring_session']` marker so Geneo's client-side multi-session detector starts clean.
+- **Proctoring popups are dismissed by their visible title and exact button**, never with Escape (which breaks fullscreen) or with End Test:
+  - `Multiple Sessions Detected` -> `OK`
+  - `Avoid Switching Tabs` -> `OK, I UNDERSTAND`
+  - `Idle for Too Long` -> `CONTINUE`
+  - `Kindly Use Fullscreen Mode` -> `ENTER FULLSCREEN MODE`
+  - `The allotted time for the assessment has ended.` -> `Ok` (returns to `/home`)
+- **Answers are selected by Geneo's `data-id="option_1"..."option_5"` option cards** (and `option_true`/`option_false` for True/False), so badge images or math in the question stem cannot break the click.
+- **End of test:** Geneo shows "You have answered all the questions." / "Do you want to end the test?" with `END TEST` (`button[data-id='delete_yes_button']`). The runner clicks `END TEST`, waits for `/submitted-assessment?assessmentId=...`, and stops instead of re-counting the same multi-subject assessment.
+- **Important:** while a run is solving, **log out of Geneo on your phone and any other browser**. Geneo records other active sessions as proctoring violations (`multipleSessions`) in its proctoring log even when the popup is dismissed.
+
 ## Supported AI Providers
 
 | Provider | Secret(s) to add | Default models (free tier) | Get a key |
@@ -112,7 +127,7 @@ Max-effort mode is **ON by default** (`GENEO_MAX_EFFORT=true`; set the variable 
 - **Always 3 independent passes** per question: initial solve, blind recheck from a different provider, and strict examiner audit. Pass 1's "high confidence" never skips rechecks.
 - **4th tie-breaker pass** whenever the first three checks are not unanimous (2-1 split, 2-2 split, or 3-way split); majority/confidence resolves the vote.
 - **Strongest models throughout:** no downgrade to fast models after 10 minutes and no rush-mode shortcuts after 13 minutes. `GENEO_MIN_RECHECKS`/`GENEO_MAX_RECHECKS` cannot lower the 3–4 pass floor while max effort is on.
-- Max effort applies the full verification to every account in a multi-account run. The per-assessment hard cutoff (`HARD_LIMIT_SEC`, 14:30) still force-submits before Geneo's 15-minute limit so answers already chosen are not lost.
+- Max effort applies the full verification to every account in a multi-account run. The per-assessment budget (`GENEO_EXAM_BUDGET_MIN`, default 50:00) force-submits through Geneo's `End Test` -> `END TEST` dialog so answers already chosen are not lost; Geneo's own exam timer can still end the test earlier when it expires.
 
 To restore the older speed shortcuts (skip pass 3 when Pass 1 is very confident, switch to fast models at 10:00, skip passes in the last minutes when confident), set the repository variable `GENEO_MAX_EFFORT` to `false`.
 
@@ -123,6 +138,7 @@ Set these under **Settings -> Secrets and variables -> Actions -> Variables** (e
 | Variable | Default | Purpose |
 |---|---|---|
 | `GENEO_MAX_ACCOUNTS` | `5` | Maximum number of accounts from `GENEO_ACCOUNTS` solved sequentially per run |
+| `GENEO_EXAM_BUDGET_MIN` | `50` | Per-account assessment time budget in minutes before force-submitting (`End Test` -> `END TEST`) |
 | `GENEO_MAX_EFFORT` | `true` | Max-effort verification (3 passes + 4th tie-breaker, strongest models, no rush shortcuts) |
 | `GENEO_MIN_RECHECKS` | `2` (raised to 3 in max effort) | Minimum passes per question |
 | `GENEO_MAX_RECHECKS` | `3` (raised to 4 in max effort) | Maximum passes per question (including tie-breaker) |
@@ -155,7 +171,7 @@ The workflow runs automatically using the cron schedule in `.github/workflows/ge
 
 Scheduled runs execute `python geneo_runner.py --once` (without `--verify`/`--force`). The runner's `in_active_window()` matches those windows and adds a 15-minute grace period so a run that GitHub starts late (scheduled workflows can be delayed at busy times) still executes.
 
-Each triggered run works through the accounts in `GENEO_ACCOUNTS` up to `GENEO_MAX_ACCOUNTS` (default 5), in order. Each account can spend up to ~15 minutes on its assessment, so the workflow job timeout is **180 minutes**; if you set `GENEO_MAX_ACCOUNTS` much higher than about 10, raise `timeout-minutes` in `.github/workflows/geneo.yml` (GitHub's maximum is 360). Runs are serialized by the `geneo-single-run` concurrency group. Debug screenshots for every account are uploaded as the `debug-artifacts` artifact (`acct01_*.png`, `acct02_*.png`, ...).
+Each triggered run works through the accounts in `GENEO_ACCOUNTS` up to `GENEO_MAX_ACCOUNTS` (default 5), in order. Each account can spend up to `GENEO_EXAM_BUDGET_MIN` (default 50) minutes on its assessment, so the workflow job timeout is **300 minutes**; the runner moves to the next account as soon as an assessment is submitted. If you set `GENEO_MAX_ACCOUNTS` much higher than about 5 or raise the budget, raise `timeout-minutes` in `.github/workflows/geneo.yml` (GitHub's maximum is 360). Runs are serialized by the `geneo-single-run` concurrency group. Debug screenshots for every account are uploaded as the `debug-artifacts` artifact (`acct01_*.png`, `acct02_*.png`, ...).
 
 Keep these points in mind for hands-off operation:
 
