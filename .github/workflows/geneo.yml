@@ -3,30 +3,14 @@ name: Geneo Cloud Runner
 on:
   workflow_dispatch:
   schedule:
-    # Plain UTC crontab (IST = UTC+5:30, no DST) so GitHub's scheduler never depends on the newer
-    # per-schedule `timezone:` feature. Comments show the IST times the runner's in_active_window() expects.
-
-    # --- Mon-Sat 11:30 AM - 3:00 PM IST (06:00 - 09:30 UTC) ---
-    # 11:30, 11:45 IST (06:00, 06:15 UTC)
-    - cron: '0,15 6 * * 1-6'
-    # 12:00, 12:10, 12:20 IST (06:30, 06:40, 06:50 UTC)
-    - cron: '30,40,50 6 * * 1-6'
-    # 12:30 - 2:20 PM IST every 10 mins (07:00 - 08:50 UTC)
-    - cron: '*/10 7,8 * * 1-6'
-    # 2:30, 2:40, 2:50 PM IST (09:00, 09:10, 09:20 UTC)
-    - cron: '0,10,20 9 * * 1-6'
-
-    # --- Saturday extra 6:00 - 7:00 PM IST (12:30 - 13:30 UTC) ---
-    # 6:00, 6:15 PM IST (12:30, 12:45 UTC)
-    - cron: '30,45 12 * * 6'
-    # 6:30, 6:40, 6:50 PM IST (13:00, 13:10, 13:20 UTC)
-    - cron: '0,10,20 13 * * 6'
-
-    # --- Sunday 1:00 - 2:00 PM IST (07:30 - 08:30 UTC) ---
-    # 1:00, 1:15 PM IST (07:30, 07:45 UTC)
-    - cron: '30,45 7 * * 0'
-    # 1:30, 1:40, 1:50 PM IST (08:00, 08:10, 08:20 UTC)
-    - cron: '0,10,20 8 * * 0'
+    # 11:00 - 11:30 AM IST (05:30 - 05:59 UTC): every 15 mins (Mon-Sat)
+    - cron: '30,45 5 * * 1-6'
+    # 11:30 AM - 1:00 PM IST (06:00 - 07:30 UTC): every 5 mins (peak, Mon-Sat)
+    - cron: '*/5 6 * * 1-6'
+    - cron: '0,5,10,15,20,25,30 7 * * 1-6'
+    # 1:00 - 2:00 PM IST (07:40 - 08:20 UTC): every 10 mins (no checks after 2:00 PM, Mon-Sat)
+    - cron: '40,50 7 * * 1-6'
+    - cron: '0,10,20 8 * * 1-6'
 
 concurrency:
   group: geneo-single-run
@@ -49,7 +33,7 @@ jobs:
       - name: Install Python packages
         run: |
           python -m pip install --quiet --upgrade pip
-          python -m pip install --quiet playwright google-genai tzdata
+          python -m pip install --quiet -r requirements.txt
           PW_VER=$(python -c "import importlib.metadata as m; print(m.version('playwright'))")
           echo "PW_VER=$PW_VER" >> "$GITHUB_ENV"
 

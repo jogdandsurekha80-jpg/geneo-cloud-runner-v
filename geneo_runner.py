@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from google import genai
@@ -89,8 +89,8 @@ def mask_user(user: str) -> str:
     return f"{u[:2]}***{u[-1]}"
 
 
-def parse_geneo_accounts(raw: str) -> list[tuple[str, str]]:
-    """Parses the GENEO_ACCOUNTS secret into ordered (user, password) pairs.
+def parse_geneo_accounts(raw: str, source_name: str = "GENEO_ACCOUNTS") -> list[tuple[str, str]]:
+    """Parses a Geneo accounts secret into ordered (user, password) pairs.
 
     Accepted formats:
     - JSON array of objects: [{"user": "id1", "pass": "pw1"}, ...]
@@ -107,14 +107,14 @@ def parse_geneo_accounts(raw: str) -> list[tuple[str, str]]:
         try:
             data = json.loads(text)
         except Exception as e:
-            raise ValueError(f"GENEO_ACCOUNTS is not valid JSON: {e}") from e
+            raise ValueError(f"{source_name} is not valid JSON: {e}") from e
         if isinstance(data, dict):
             if any(k in data for k in ("user", "username", "geneo_id", "id", "email", "pass", "password")):
                 data = [data]
             else:
                 data = [{"user": k, "pass": v} for k, v in data.items()]
         if not isinstance(data, list):
-            raise ValueError("GENEO_ACCOUNTS JSON must be a list of {user, pass} objects or an object map")
+            raise ValueError(f"{source_name} JSON must be a list of {{user, pass}} objects or an object map")
         for item in data:
             if isinstance(item, dict):
                 user = str(
@@ -157,17 +157,31 @@ def parse_geneo_accounts(raw: str) -> list[tuple[str, str]]:
     return unique
 
 
-GENEO_ACCOUNTS_RAW = env_str("GENEO_ACCOUNTS", "")
+# Primary multi-account secret: GENEO_ACCOUNTS_JSON = JSON list [{"user":"id1","pass":"pw1"}, ...].
+# Legacy GENEO_ACCOUNTS (same JSON / map / "user,pass" lines) is still read when the new secret is empty.
+# If neither is set, fall back to the single legacy GENEO_USER + GENEO_PASS pair.
+GENEO_ACCOUNTS_JSON_RAW = env_str("GENEO_ACCOUNTS_JSON", "")
+GENEO_ACCOUNTS_LEGACY_RAW = env_str("GENEO_ACCOUNTS", "")
+GENEO_ACCOUNTS_RAW = GENEO_ACCOUNTS_JSON_RAW or GENEO_ACCOUNTS_LEGACY_RAW
 GENEO_ACCOUNTS_ERROR = ""
 try:
-    GENEO_ACCOUNTS = parse_geneo_accounts(GENEO_ACCOUNTS_RAW)
+    GENEO_ACCOUNTS = parse_geneo_accounts(
+        GENEO_ACCOUNTS_RAW,
+        source_name="GENEO_ACCOUNTS_JSON" if GENEO_ACCOUNTS_JSON_RAW else "GENEO_ACCOUNTS",
+    )
 except ValueError as exc:
     GENEO_ACCOUNTS = []
     GENEO_ACCOUNTS_ERROR = str(exc)
 if not GENEO_ACCOUNTS and not GENEO_ACCOUNTS_ERROR and GENEO_USER and GENEO_PASS:
     GENEO_ACCOUNTS = [(GENEO_USER, GENEO_PASS)]
-# Sequential multi-account limit: solve at most this many accounts per run (in GENEO_ACCOUNTS order).
-GENEO_MAX_ACCOUNTS = env_int("GENEO_MAX_ACCOUNTS", 5, minimum=1)
+# Sequential multi-account cap: solve at most this many accounts per run (in list order).
+# MAX_ACCOUNTS is the documented variable; GENEO_MAX_ACCOUNTS is the legacy alias.
+MAX_ACCOUNTS = (
+    env_int("MAX_ACCOUNTS", 5, minimum=1)
+    if env_str("MAX_ACCOUNTS", "")
+    else env_int("GENEO_MAX_ACCOUNTS", 5, minimum=1)
+)
+GENEO_MAX_ACCOUNTS = MAX_ACCOUNTS  # backward-compatible alias
 
 
 # --- AI router: multi-provider vision routing with fallback + cross-provider recheck ---
@@ -287,6 +301,14 @@ if BYPASSED_API_KEY and _bypassed_base_url and BYPASSED_MODELS:
         "models": BYPASSED_MODELS,
     }
 
+# DeepSeek text solver (OpenAI-compatible chat completions): default model for text-only questions.
+# Questions with an image/figure or that DeepSeek flags {"need_vision": true} fall back to Gemini Vision.
+DEEPSEEK_API_KEY = env_str("DEEPSEEK_API_KEY")
+DEEPSEEK_BASE_URL = env_str("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_MODEL = env_str("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_TIMEOUT = env_int("DEEPSEEK_TIMEOUT", 90, minimum=10)
+DEEPSEEK_CHAT_URL = _normalize_openai_url(DEEPSEEK_BASE_URL) if DEEPSEEK_API_KEY else ""
+
 _DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom,bypassed"
 _DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom,bypassed"
 AI_PROVIDER_ORDER = _split_csv(env_str("AI_PROVIDER_ORDER", _DEFAULT_PROVIDER_ORDER).lower())
@@ -318,9 +340,7 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 # Active solve windows (IST, minutes from midnight) — keep in sync with the cron schedule in
 # .github/workflows/geneo.yml. The grace period lets runs that GitHub scheduled slightly late still execute.
 SCHEDULE_DELAY_GRACE_MIN = 15
-WEEKDAY_WINDOW = (11 * 60 + 30, 15 * 60)          # Mon-Sat 11:30 - 15:00
-SATURDAY_EVENING_WINDOW = (18 * 60, 19 * 60)      # Sat 18:00 - 19:00
-SUNDAY_WINDOW = (13 * 60, 14 * 60)                # Sun 13:00 - 14:00
+WEEKDAY_WINDOW = (11 * 60, 14 * 60)          # Mon-Sat 11:00 - 14:00
 POLL_SECONDS = 300        # 5 minutes (local loop mode)
 PRIMARY_CUTOFF_SEC = 600  # 10:00 -> switch from primary to flash-lite
 RUSH_THRESHOLD_SEC = 780  # 13:00 -> minimal delay, rapid mode
@@ -339,7 +359,22 @@ MAX_RECHECKS = max(MIN_RECHECKS, 4 if MAX_EFFORT else 0, _env_max_rechecks)
 SURE_CONFIDENCE = float(os.environ.get("GENEO_SURE_CONFIDENCE", "0.90") or "0.90")
 ANSWER_CACHE_PATH = os.path.abspath("./answer_cache.json")  # persistent per-question decision cache
 AUTO_CONFIRM_SEC = float(os.environ.get("GENEO_AUTO_CONFIRM_SEC", "3") or "3")  # --auto-confirm wait
-DEBUG_PREFIX = ""  # set to "acct01_" etc. while solving a multi-account batch so debug files never collide
+DEBUG_PREFIX = ""   # optional filename prefix kept for legacy/single-account callers
+DEBUG_SUBDIR = ""   # per-account debug folder (e.g. "acc_01_student") while solving a multi-account batch
+
+
+def safe_account_slug(user: str, max_len: int = 24) -> str:
+    """Builds a filesystem-safe folder token from a Geneo user ID (keeps the local part before '@')."""
+    base = (user or "").strip().split("@")[0].lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "_", base).strip("_-")
+    return (slug[:max_len].rstrip("_-") or "account")
+
+
+def active_debug_dir(base_dir: str) -> str:
+    """Returns the active debug output directory (per-account subfolder when DEBUG_SUBDIR is set)."""
+    out = os.path.join(base_dir, DEBUG_SUBDIR) if DEBUG_SUBDIR else base_dir
+    os.makedirs(out, exist_ok=True)
+    return out
 
 LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
 NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
@@ -348,14 +383,14 @@ NUM_TO_LETTER = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
 def validate_secrets() -> None:
     if GENEO_ACCOUNTS_ERROR:
         raise RuntimeError(
-            f"Invalid GENEO_ACCOUNTS secret: {GENEO_ACCOUNTS_ERROR}. "
-            'Use a JSON array like [{"user":"id1","pass":"pw1"},{"user":"id2","pass":"pw2"}] '
-            "or one 'user,pass' per line in Settings -> Secrets and variables -> Actions -> Secrets."
+            f"Invalid Geneo accounts secret: {GENEO_ACCOUNTS_ERROR}. "
+            'Set GENEO_ACCOUNTS_JSON to a JSON list like [{"user":"id1","pass":"pw1"},{"user":"id2","pass":"pw2"}] '
+            "in Settings -> Secrets and variables -> Actions -> Secrets."
         )
     if not GENEO_ACCOUNTS:
         raise RuntimeError(
-            "Missing required GitHub Secrets / .env vars: set GENEO_ACCOUNTS (JSON array of "
-            '[{"user":"...","pass":"..."}] or "user,pass" lines) for one or more accounts, or the '
+            "Missing required GitHub Secrets / .env vars: set GENEO_ACCOUNTS_JSON (JSON list of "
+            '[{"user":"...","pass":"..."}]) for one or more accounts, or the '
             "legacy GENEO_USER + GENEO_PASS pair. Add them in .env locally or "
             "Settings -> Secrets and variables -> Actions -> Secrets."
         )
@@ -657,13 +692,7 @@ def in_active_window(now: datetime | None = None) -> bool:
     day = t.weekday()  # Mon=0 ... Sat=5, Sun=6
     mins = t.hour * 60 + t.minute
     grace = SCHEDULE_DELAY_GRACE_MIN
-    if day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1] + grace:
-        return True
-    if day == 5 and SATURDAY_EVENING_WINDOW[0] <= mins < SATURDAY_EVENING_WINDOW[1] + grace:
-        return True
-    if day == 6 and SUNDAY_WINDOW[0] <= mins < SUNDAY_WINDOW[1] + grace:
-        return True
-    return False
+    return day <= 5 and WEEKDAY_WINDOW[0] <= mins < WEEKDAY_WINDOW[1] + grace
 
 
 def daily_runs_guard() -> bool:
@@ -674,8 +703,9 @@ def daily_runs_guard() -> bool:
     if not repo or not token:
         return True
     try:
-        today = now_ist().strftime("%Y-%m-%d")
-        url = f"https://api.github.com/repos/{repo}/actions/runs?created>={today}T00:00:00Z&per_page=1"
+        ist_midnight = now_ist().replace(hour=0, minute=0, second=0, microsecond=0)
+        since = ist_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = f"https://api.github.com/repos/{repo}/actions/runs?created>={since}&per_page=1"
         req = urllib.request.Request(url, headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -741,7 +771,7 @@ def supervised_input(prompt: str, auto_confirm: bool = False, timeout_s: float =
 
 def save_debug(page, name: str) -> None:
     try:
-        path = os.path.join(DEBUG_DIR, f"{DEBUG_PREFIX}{name}.png")
+        path = os.path.join(active_debug_dir(DEBUG_DIR), f"{DEBUG_PREFIX}{name}.png")
         page.screenshot(path=path, full_page=False)
     except Exception:
         pass
@@ -774,7 +804,7 @@ def dump_dom(page, stage: str) -> None:
             }
             return { url: location.href, title: document.title, vw: window.innerWidth, vh: window.innerHeight, elements: items };
         }""")
-        out = os.path.join(DOM_DIR, f"{DEBUG_PREFIX}{stage}.json")
+        out = os.path.join(active_debug_dir(DOM_DIR), f"{DEBUG_PREFIX}{stage}.json")
         blob = json.dumps(data, indent=2, ensure_ascii=False)
         # Sanitize control chars and cap at 30 KB
         blob = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", blob)
@@ -921,6 +951,11 @@ def ensure_fullscreen_modal_cleared(page) -> bool:
 def is_login_url(url: str) -> bool:
     u = (url or "").lower()
     return ("login" in u) or ("enter-uid" in u)
+
+
+def is_subject_list_url(url: str) -> bool:
+    u = (url or "").lower()
+    return ("/start-exam" in u) or ("/fa-start-cover" in u)
 
 
 def make_tiny_png(width: int = 32, height: int = 32) -> bytes:
@@ -1654,55 +1689,81 @@ def is_exam_finished_url(page) -> bool:
 
 
 # ---------------- STATELESS VISION SOLVER (2-3x RECHECK CONSENSUS) ----------------
-SOLVER_PROMPT = """Solve the academic question shown in this Geneo assessment screenshot (CBSE Class 10 / NCERT standard).
-IMPORTANT: Geneo displays option badges as green circles numbered 1, 2, 3, 4 (NOT A, B, C, D).
-Return ONLY a single valid JSON object (not an array) with this exact schema:
+SOLVER_PROMPT = """<role>
+You are a strict CBSE Class 10 (NCERT) examiner solving an assessment question from a screenshot.
+</role>
+
+<rules>
+1. TRANSCRIBE FIRST: Read the exact question stem, boxed extract, equation, diagram labels, and all options (numbered 1, 2, 3, 4 by the green circular badges—NEVER A, B, C, D).
+2. MATCH QUESTION TYPE: Read the top-left blue badge:
+   - "MCQ Single" -> type="mcq_single" (return EXACTLY 1 option number).
+   - "MCQ Multiple" -> type="mcq_multi" (test EVERY option 1-4 individually as TRUE/FALSE; include ONLY strictly correct options).
+   - True/False -> type="true_false" (return ["True"] or ["False"]).
+   - Text/Blank -> type="text" (return one concise NCERT keyword/value).
+3. TRAP CHECK: Explicitly check for negations ("NOT", "incorrect", "false", "except"), subject-verb agreement ("We has" is WRONG), sign errors, powers/roots, and unit conversions.
+4. MATH PROOF: For math/physics/chemistry, write the formula, substitute values, and compute the exact result in "reasoning" BEFORE choosing an option.
+5. BADGE CHECK: Verify the green circular number ("1", "2", "3", "4") aligns with the exact visible text in "answer_texts".
+</rules>
+
+<output_format>
+Return ONLY a single raw JSON object (no markdown fences, no wrapping array):
 {
-  "reasoning": "concise step-by-step calculation or NCERT logic verifying the answer",
+  "reasoning": "1) Traps/question goal. 2) Step-by-step calculation or per-option audit (1: ..., 2: ..., 3: ..., 4: ...). 3) Verified final choice.",
   "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
   "answers": ["1"],
   "answer_texts": ["exact visible text of each chosen option"],
   "confidence": 0.95
 }
-Rules:
-- First think carefully in "reasoning" before choosing "answers".
-- Check the badge at top-left: "MCQ Single" -> type="mcq_single" (pick exactly 1 number); "MCQ Multiple" -> type="mcq_multi" (pick ALL correct numbers, e.g. ["1", "3"]); "True/False" -> type="true_false" (answers ["True"] or ["False"]).
-- Read boxed extracts, equations, units, signs, diagrams, and negations ("NOT", "incorrect", "except") very carefully.
-- Always return 1-based option NUMBERS ("1", "2", "3", "4") in "answers" for MCQs, matching the green circular badge beside each option.
-- Also copy the exact visible option text into "answer_texts" in the same order.
-- For True/False: put ["True"] or ["False"] in both "answers" and "answer_texts".
-- For fill-in-the-blank or short text input: set type="text" and put one concise, keyword-accurate NCERT answer in "answers".
-- Set "confidence" between 0.0 and 1.0 honestly (use >= 0.92 ONLY when 100% certain).
-- Output raw JSON only."""
+Set "confidence" honestly (0.0 to 1.0); use >= 0.92 ONLY when 100% certain.
+</output_format>"""
 
-RECHECK_PROMPT_2 = """Perform an INDEPENDENT second verification of the Geneo assessment question in this screenshot (CBSE Class 10 / NCERT standard).
-Do not guess quickly—audit every detail from scratch:
-- Re-read the question for traps: "NOT", "incorrect", "false", "except", units, sign errors, powers, and diagram labels.
-- Re-solve any math/science calculation step-by-step and double-check every single option (1, 2, 3, 4).
-- Confirm the green circular option NUMBER (1, 2, 3, 4) aligns with the exact option text you chose.
-Return ONLY a single valid JSON object (not an array):
+RECHECK_PROMPT_2 = """<role>
+You are an independent CBSE Class 10 auditor performing a blind second verification of this screenshot.
+</role>
+
+<rules>
+1. Re-read the question and every option from scratch without rushing.
+2. Re-compute every algebraic step, sign, fraction, root, or grammar rule independently.
+3. For MCQ Multiple, evaluate options 1, 2, 3, and 4 one by one and reject any option with even a minor grammatical, factual, or mathematical flaw.
+4. Confirm the green circular badge number ("1", "2", "3", "4") matches the exact text in "answer_texts".
+</rules>
+
+<output_format>
+Return ONLY a single raw JSON object (not an array):
 {
-  "reasoning": "independent step-by-step check and elimination of wrong options",
+  "reasoning": "Independent calculation or per-option TRUE/FALSE check (1..4).",
   "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
   "answers": ["1"],
   "answer_texts": ["exact visible text of each chosen option"],
   "confidence": 0.95
-}"""
+}
+</output_format>"""
 
-AUDIT_PROMPT_3_TEMPLATE = """You are a strict CBSE Class 10 examiner performing the FINAL 3rd recheck before submitting an answer on Geneo.
-Two earlier independent checks produced the following candidates:
+AUDIT_PROMPT_3_TEMPLATE = """<role>
+You are a senior CBSE Class 10 examiner performing the FINAL tie-breaker audit.
+</role>
+
+<prior_checks>
 - Check 1: answers={ans1}, texts={txt1}, confidence={conf1:.2f}, reasoning={reason1}
 - Check 2: answers={ans2}, texts={txt2}, confidence={conf2:.2f}, reasoning={reason2}
+</prior_checks>
 
-Re-read the screenshot from scratch, inspect every calculation, diagram, negation ("NOT"/"incorrect"), and green option badge number (1, 2, 3, 4).
-Identify which check (if either) made a mistake, verify the exact correct answer, and return ONLY a single valid JSON object (not an array):
+<rules>
+1. Inspect the screenshot directly—do NOT blindly trust Check 1 or Check 2.
+2. Identify the exact mistake if they disagree (missed "NOT", sign/arithmetic error, wrong green badge number, or an invalid option included in MCQ Multiple).
+3. Prove the winning option(s) using the exact NCERT rule or step-by-step math.
+</rules>
+
+<output_format>
+Return ONLY a single raw JSON object (not an array):
 {{
-  "reasoning": "final audit explaining why the chosen option is definitely right and why competing options are wrong",
+  "reasoning": "Exact error found in competing answer(s) + final proof for the chosen option(s).",
   "type": "mcq_single" | "mcq_multi" | "true_false" | "text",
   "answers": ["1"],
   "answer_texts": ["exact visible text of each chosen option"],
   "confidence": 0.98
-}}"""
+}}
+</output_format>"""
 
 TIEBREAK_PROMPT_4 = RECHECK_PROMPT_2 + """
 A panel of earlier independent checks did not reach a unanimous answer. You are the independent tie-breaker:
@@ -1802,6 +1863,147 @@ class AIUnavailableError(RuntimeError):
         super().__init__(message)
         self.answered = answered
         self.modals_cleared = modals_cleared
+
+
+ROUTER_VISION_FALLBACK_MSG = "[ROUTER] Image/diagram detected -> switching to Gemini Vision for this question"
+
+DEEPSEEK_SOLVER_PROMPT = """<role>
+You are a strict CBSE Class 10 (NCERT) examiner solving an assessment question from TEXT extracted from the left question pane.
+</role>
+
+<question>
+Question type badge: {ui_type}
+Text extracted from the screen (question + options):
+---
+{question_text}
+---
+</question>
+
+<vision_check>
+If the question mentions or requires a figure, diagram, graph, chart, table, map, picture or image, OR the extracted text/equations are incomplete or broken (for example missing symbols, fractions, superscripts, roots, or math that only makes sense on screen), you MUST return ONLY:
+{{"need_vision": true}}
+Never guess or reconstruct a missing figure or broken equation from text.
+</vision_check>
+
+<rules>
+1. Match the question type: "mcq_single" -> EXACTLY 1 option number ("1".."4"); "mcq_multi" -> evaluate EVERY option and return only strictly correct option numbers; "true_false" -> ["True"] or ["False"]; "text" -> one concise NCERT keyword/value.
+2. Options are numbered 1, 2, 3, 4 (green circular badges) - NEVER A, B, C, D.
+3. Check negations ("NOT", "incorrect", "except"), subject-verb agreement, signs, units and powers. For math/physics/chemistry write the formula and calculation in "reasoning" before choosing.
+4. "answer_texts" must quote the exact visible text of each chosen option.
+5. If the badge says "unknown", infer the type from the options/text and set "type" accurately.
+</rules>
+
+<output_format>
+Return ONLY one raw JSON object (no markdown fences, no prose).
+For a solvable text question:
+{{"reasoning": "1) Goal/traps. 2) Step-by-step calculation or per-option audit. 3) Final verified choice.", "type": "mcq_single" | "mcq_multi" | "true_false" | "text", "answers": ["1"], "answer_texts": ["exact visible text"], "confidence": 0.95}}
+
+If seeing the screen is required:
+{{"need_vision": true}}
+</output_format>"""
+
+
+def _deepseek_chat(prompt: str) -> str:
+    """Calls DeepSeek's OpenAI-compatible chat completions endpoint and returns the message content."""
+    if not DEEPSEEK_API_KEY or not DEEPSEEK_CHAT_URL:
+        raise AIProviderError("DEEPSEEK_API_KEY is not configured")
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "temperature": 0.0,
+        "stream": False,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": "You are a strict CBSE Class 10 examiner. Reply with one JSON object only."},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+    }
+    req = urllib.request.Request(DEEPSEEK_CHAT_URL, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=DEEPSEEK_TIMEOUT) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        raise AIProviderError(f"invalid JSON response: {raw[:200]}") from e
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices:
+        raise AIProviderError(f"no choices in response: {raw[:200]}")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = "".join(str(p.get("text") or p.get("content") or "") if isinstance(p, dict) else str(p) for p in content)
+    return content if isinstance(content, str) else ""
+
+
+def solve_with_deepseek(question_text: str, ui_type: str) -> dict | None:
+    """Solves a text-only question with DeepSeek (no screenshot).
+
+    Returns {"need_vision": True} when the model says the screen/diagram/equation must be seen,
+    the standard answer dict (reasoning/type/answers/answer_texts/confidence) on success,
+    or None when DeepSeek is unavailable or fails (caller falls back to Gemini Vision).
+    """
+    if not DEEPSEEK_API_KEY:
+        return None
+    text = (question_text or "").strip()
+    if not text:
+        return None
+    prompt = DEEPSEEK_SOLVER_PROMPT.format(
+        ui_type=(ui_type or "unknown"),
+        question_text=text[:8000],
+    )
+    try:
+        content = _deepseek_chat(prompt)
+        if not content.strip():
+            print("[ROUTER WARN] DeepSeek returned an empty response; falling back to Gemini Vision", flush=True)
+            return None
+        parsed, _ = parse_json_object(content)
+        if not isinstance(parsed, dict):
+            print("[ROUTER WARN] DeepSeek returned non-JSON output; falling back to Gemini Vision", flush=True)
+            return None
+        need_vision = parsed.get("need_vision")
+        if need_vision is True or str(need_vision).strip().lower() in ("true", "yes", "1"):
+            return {"need_vision": True}
+        raw_answers = parsed.get("answers")
+        if raw_answers is None:
+            answers: list[str] = []
+        elif isinstance(raw_answers, list):
+            answers = [str(a).strip() for a in raw_answers if str(a).strip()]
+        else:
+            answers = [str(raw_answers).strip()] if str(raw_answers).strip() else []
+        if not answers:
+            print("[ROUTER WARN] DeepSeek returned no answers; falling back to Gemini Vision", flush=True)
+            return None
+        raw_texts = parsed.get("answer_texts")
+        if isinstance(raw_texts, list):
+            answer_texts = [str(t).strip() for t in raw_texts if str(t).strip()]
+        elif raw_texts:
+            answer_texts = [str(raw_texts).strip()]
+        else:
+            answer_texts = []
+        qtype = str(parsed.get("type") or ui_type or "mcq_single").strip().lower()
+        if qtype not in ("mcq_single", "mcq_multi", "true_false", "text"):
+            qtype = (ui_type or "mcq_single").strip().lower()
+        effective_type = (ui_type or qtype or "mcq_single").strip().lower()
+        if effective_type == "mcq_single" and len(answers) != 1:
+            print(f"[ROUTER WARN] DeepSeek returned {len(answers)} answers for MCQ Single; using Gemini Vision", flush=True)
+            return None
+        if effective_type == "true_false" and len(answers) != 1:
+            print(f"[ROUTER WARN] DeepSeek returned {len(answers)} answers for True/False; using Gemini Vision", flush=True)
+            return None
+        return {
+            "reasoning": str(parsed.get("reasoning") or ""),
+            "type": qtype,
+            "answers": answers,
+            "answer_texts": answer_texts,
+            "confidence": _extract_confidence(parsed),
+            "need_vision": False,
+        }
+    except Exception as e:
+        print(f"[ROUTER WARN] DeepSeek request failed: {str(e)[:200]}", flush=True)
+        return None
 
 
 _MISSING_IMAGE_PATTERNS = (
@@ -2443,6 +2645,81 @@ def get_left_pane_bounds(page) -> tuple[float, float]:
     return max_x, min_y
 
 
+def extract_question_text_and_has_image(page) -> tuple[str, bool]:
+    """Extracts visible question + option text from the left question pane and detects figures.
+
+    has_image is True when the question pane shows any visible <img>, <canvas>, or <svg>
+    larger than 60x60 px. On extraction failure returns ("", True) so the caller uses Vision.
+    """
+    try:
+        max_x, min_y = get_left_pane_bounds(page)
+        # Start just above the "Q. N" line so the top navigation bar is excluded from the text.
+        pane_top = max(0.0, float(min_y) - 90.0)
+        try:
+            q_el = page.get_by_text(re.compile(r"^Q\.\s*\d+")).first
+            if q_el.is_visible():
+                q_box = q_el.bounding_box()
+                if q_box:
+                    pane_top = max(0.0, float(q_box["y"]) - 35.0)
+        except Exception:
+            pass
+        data = page.evaluate(
+            """([maxX, paneTop]) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (!s) return false;
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') <= 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const rectInPane = (r) => {
+                    const left = Math.max(r.left, 0);
+                    const right = Math.min(r.right, window.innerWidth);
+                    if (right <= left) return false;
+                    if (r.bottom <= paneTop || r.top >= window.innerHeight) return false;
+                    // Majority of the text/element must sit inside the left question pane.
+                    return ((left + right) / 2) < maxX;
+                };
+                const parts = [];
+                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                    const node = walker.currentNode;
+                    const txt = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt) continue;
+                    const parent = node.parentElement;
+                    if (!parent) continue;
+                    if (parent.closest('script, style, noscript, template, [aria-hidden="true"]')) continue;
+                    if (!isVisible(parent)) continue;
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0 && rectInPane(r));
+                    if (!rects.length) continue;
+                    const top = Math.min(...rects.map(r => r.top));
+                    const left = Math.min(...rects.map(r => r.left));
+                    parts.push({ top: top, left: left, text: txt });
+                }
+                parts.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+                const text = parts.map(p => p.text).join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 8000);
+                let hasImage = false;
+                for (const el of document.querySelectorAll('img, canvas, svg')) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 60 && r.height > 60 && r.right > 0 && r.bottom > paneTop && r.top < window.innerHeight && r.left < maxX) {
+                        if (isVisible(el)) { hasImage = true; break; }
+                    }
+                }
+                return { text: text, hasImage: hasImage };
+            }""",
+            [max_x, pane_top],
+        )
+        if isinstance(data, dict):
+            return str(data.get("text") or "").strip(), bool(data.get("hasImage"))
+        return "", True
+    except Exception as e:
+        print(f"[ROUTER WARN] Question text extraction failed ({str(e)[:140]}); using Gemini Vision", flush=True)
+        return "", True
+
+
 def get_mcq_multi_checkboxes(page):
     """Returns the ordered list of visible option checkboxes inside the left question pane."""
     max_x, min_y = get_left_pane_bounds(page)
@@ -2837,7 +3114,7 @@ def try_submit_popup(page, force_any_submit: bool = False, supervised: bool = Fa
 def return_to_subject_list(page, card_url: str) -> None:
     """Returns to the assessment cover page (/start-exam or /fa-start-cover) so the next START/RESUME TEST runs."""
     url_l = (getattr(page, "url", "") or "").lower()
-    if "/start-exam" not in url_l and "/fa-start-cover" not in url_l:
+    if not is_subject_list_url(url_l):
         click_first_visible([
             page.get_by_role("button", name=re.compile(r"^(back|go back|done|close|continue|view assessment)$", re.I)),
             page.get_by_text(re.compile(r"^(back|go back|done|view assessment)$", re.I)),
@@ -3512,6 +3789,11 @@ def main() -> None:
     verify = "--verify" in sys.argv
     supervised = "--supervised" in sys.argv
 
+    # Free-tier minutes guard: skip scheduled (cron) runs once today's Actions run count hits MAX_DAILY_RUNS.
+    if run_once and not (force or verify or supervised) and not daily_runs_guard():
+        print("[GUARD] Minutes guard: today's Actions run count is at the cap; skipping this scheduled run.", flush=True)
+        return
+
     print(
         f"[EFFORT] {'MAX' if MAX_EFFORT else 'standard'} | recheck passes {MIN_RECHECKS}-{MAX_RECHECKS} | "
         f"primary cutoff={'disabled' if MAX_EFFORT else f'{PRIMARY_CUTOFF_SEC}s'} | "
@@ -3602,7 +3884,7 @@ def main() -> None:
                     send_alert(f"Geneo Runner Error: {e}")
                     raise
             else:
-                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside active IST window (Mon-Sat 11:30-15:00, Sat 18:00-19:00, Sun 13:00-14:00). Skipping.", flush=True)
+                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside active IST window (Mon-Sat 11:00-14:00). Skipping.", flush=True)
             ctx.close()
             if exit_code:
                 sys.exit(exit_code)

@@ -1,0 +1,4 @@
+# Runtime dependencies for geneo_runner.py (installed by CI in .github/workflows/geneo.yml).
+playwright
+google-genai
+tzdata
