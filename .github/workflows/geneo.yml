@@ -6,6 +6,10 @@ on:
     # Plain UTC crontab (IST = UTC+5:30, no DST) so GitHub's scheduler never depends on the newer
     # per-schedule `timezone:` feature. Comments show the IST times the runner's in_active_window() expects.
 
+    # TEMP diagnostic: fires every 5 minutes to verify GitHub schedule events reach this repo.
+    # Outside the IST active window the run exits immediately without logging in. Remove after verification.
+    - cron: '*/5 * * * *'
+
     # --- Mon-Sat 11:30 AM - 3:00 PM IST (06:00 - 09:30 UTC) ---
     # 11:30, 11:45 IST (06:00, 06:15 UTC)
     - cron: '0,15 6 * * 1-6'
