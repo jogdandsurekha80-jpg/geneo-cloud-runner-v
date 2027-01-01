@@ -5,14 +5,16 @@ on:
   schedule:
     # 10:00, 10:10, 10:20 IST (04:30, 04:40, 04:50 UTC): daily (Mon-Sun)
     - cron: '30,40,50 4 * * *'
-    # 11:00 and 11:15 IST (05:30, 05:45 UTC): two fires (Mon-Sat)
-    - cron: '30,45 5 * * 1-6'
-    # 11:30 AM - 1:00 PM IST (06:00 - 07:30 UTC): every 5 mins (peak, Mon-Sat)
-    - cron: '*/5 6 * * 1-6'
-    - cron: '0,5,10,15,20,25,30 7 * * 1-6'
-    # 1:10 - 1:50 PM IST (07:40 - 08:20 UTC): every 10 mins (no checks after 2:00 PM, Mon-Sat)
-    - cron: '40,50 7 * * 1-6'
-    - cron: '0,10,20 8 * * 1-6'
+    # 10:30, 10:40, 10:50 IST (05:00, 05:10, 05:20 UTC): fills the 10:20->11:00 gap, daily (Mon-Sun)
+    - cron: '0,10,20 5 * * *'
+    # 11:00 and 11:15 IST (05:30, 05:45 UTC): two fires (daily, Mon-Sun)
+    - cron: '30,45 5 * * 0-6'
+    # 11:30 AM - 1:00 PM IST (06:00 - 07:30 UTC): every 5 mins (peak, daily, Mon-Sun)
+    - cron: '*/5 6 * * 0-6'
+    - cron: '0,5,10,15,20,25,30 7 * * 0-6'
+    # 1:10 - 1:50 PM IST (07:40 - 08:20 UTC): every 10 mins (no checks after 2:00 PM, daily, Mon-Sun)
+    - cron: '40,50 7 * * 0-6'
+    - cron: '0,10,20 8 * * 0-6'
 
 concurrency:
   group: geneo-single-run

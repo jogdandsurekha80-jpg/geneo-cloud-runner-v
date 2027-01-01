@@ -48,7 +48,7 @@ jobs:
           - `/resume` — resume automatic scheduled runs
           - `/help` — show this message
 
-          Schedule (IST): Mon-Sat 11:00-14:00.
+          Schedule (IST): Daily (Mon-Sun) 10:00-14:00.
           EOF
           )"
           }

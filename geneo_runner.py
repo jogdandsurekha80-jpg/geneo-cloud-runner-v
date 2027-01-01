@@ -1174,13 +1174,36 @@ def verify_ai_providers(stop_on_first_success: bool = False) -> tuple[bool, str]
     return working > 0, summary
 
 
-def preflight_ai_providers() -> tuple[bool, str]:
+def preflight_ai_providers(attempts: int = 3, retry_wait_sec: float = 25.0) -> tuple[bool, str]:
     """Pre-START gate: True once at least one configured vision provider answers a smoke-test image.
 
     Called before clicking START/RESUME TEST so a timed exam is never started/resumed while every
     vision provider is unavailable (the runner never blind-answers a real exam).
+
+    Improvement 2: retries up to `attempts` times, waiting `retry_wait_sec` between tries, so a
+    transient 429/5xx or a provider still inside its AI_PROVIDER_COOLDOWN_SEC window gets another
+    chance before the exam is abandoned. Each retry re-runs the full readiness check, so a cooling
+    provider is only re-tested once its cooldown has expired.
     """
-    return verify_ai_providers(stop_on_first_success=True)
+    ok, info = False, "preflight not attempted"
+    for attempt in range(1, max(1, attempts) + 1):
+        if attempt > 1:
+            ready = [p for p in _provider_sequence(prefer_fast=False) if _is_provider_ready(p)]
+            print(
+                f"[PREFLIGHT] Retry {attempt}/{attempts} in {retry_wait_sec:.0f}s — ready providers: "
+                f"{', '.join(ready) or 'none ready (cooling/not configured)'} | last: {info[:140]}",
+                flush=True,
+            )
+            time.sleep(retry_wait_sec)
+        try:
+            ok, info = verify_ai_providers(stop_on_first_success=True)
+        except Exception as e:
+            ok, info = False, f"preflight error: {str(e)[:180]}"
+        if ok:
+            if attempt > 1:
+                print(f"[PREFLIGHT] PASS on attempt {attempt}/{attempts}.", flush=True)
+            return True, info
+    return False, info
 
 
 def dismiss_login_modals(page) -> bool:
@@ -3535,9 +3558,19 @@ def run_cycle(
     password: str | None = None,
 ) -> dict:
     if not ensure_logged_in(page, user=user, password=password):
-        acct_tag = f"[{DEBUG_PREFIX.rstrip('_')}] " if DEBUG_PREFIX else ""
-        send_alert(f"Geneo Login Failed {acct_tag}— check {DEBUG_PREFIX}01_after_login.png in artifacts.")
-        return {"login_ok": False, "dashboard_status": "login_failed", "subjects_done": 0, "answered": 0}
+        # Improvement 3: a single failed login is often transient (cookie modal, slow redirect, stale
+        # session). Reset storage + cookies and retry once before declaring the account dead.
+        print("[LOGIN] Attempt 1 failed — resetting session and retrying once...", flush=True)
+        try:
+            reset_browser_session(page)
+        except Exception as e:
+            print(f"[WARN] Session reset before login retry failed: {str(e)[:120]}", flush=True)
+        page.wait_for_timeout(3000)
+        if not ensure_logged_in(page, user=user, password=password):
+            acct_tag = f"[{DEBUG_PREFIX.rstrip('_')}] " if DEBUG_PREFIX else ""
+            send_alert(f"Geneo Login Failed {acct_tag}— check {DEBUG_PREFIX}01_after_login.png in artifacts.")
+            return {"login_ok": False, "dashboard_status": "login_failed", "subjects_done": 0, "answered": 0}
+        print("[LOGIN] Attempt 2 succeeded after session reset.", flush=True)
 
     body_text = wait_for_dashboard_ready(page, timeout_s=15.0)
     save_debug(page, "01a_dashboard_ready")
@@ -3894,6 +3927,13 @@ def main() -> None:
                     dash_status = "; ".join(
                         f"acct{r.get('account')}={r.get('dashboard_status', 'unknown')}" for r in results
                     ) or "no accounts"
+                    # Improvement 4: detect AI-down on EVERY path (scheduled cron runs included, not just
+                    # --verify) so a false-green run — the test is still Pending but the job exits 0 — is
+                    # reported honestly instead of looking like a pass.
+                    ai_runtime_down = any(
+                        str(r.get("dashboard_status", "")).lower().startswith("ai unavailable")
+                        for r in results
+                    )
                     if verify:
                         for r in results:
                             acct_ok = bool(r.get("login_ok"))
@@ -3916,27 +3956,47 @@ def main() -> None:
                             f"[VERIFY] 3/3 Dashboard Check: {'PASS' if login_ok else 'FAIL'} ({dash_status})",
                             flush=True,
                         )
-                        ai_runtime_down = any(
-                            str(r.get("dashboard_status", "")).lower().startswith("ai unavailable")
-                            for r in results
-                        )
                         if ai_runtime_down:
                             print(
                                 "[VERIFY] AI providers became unavailable during the run — "
                                 "stopped without blind-answering (see 98_ai_unavailable screenshots).",
                                 flush=True,
                             )
-                        if not (ai_ok and login_ok) or ai_runtime_down:
-                            exit_code = 1
-                    elif not login_ok:
+                    # Improvement 4: annotate each account outcome as a GitHub Actions warning so a run that
+                    # made no progress is visible in the Actions UI instead of silently green.
+                    for r in results:
+                        st = str(r.get("dashboard_status", ""))
+                        st_low = st.lower()
+                        acct = r.get("account")
+                        if not r.get("login_ok"):
+                            print(f"::warning::Account {acct} login failed — {st}", flush=True)
+                        elif st_low.startswith("ai unavailable"):
+                            print(f"::warning::Account {acct} AI unavailable — exam not started/resumed: {st}", flush=True)
+                        elif "did not navigate" in st_low:
+                            print(f"::warning::Account {acct} card click did not open the test — {st}", flush=True)
+                        elif "no pending card" in st_low:
+                            print(f"::warning::Account {acct} no pending/resume card found — {st}", flush=True)
+                        elif "0 active assessments" in st_low:
+                            print(f"::warning::Account {acct} 0 active assessments — nothing to solve — {st}", flush=True)
+                        elif "error" in st_low:
+                            print(f"::warning::Account {acct} dashboard error — {st}", flush=True)
+                    # Improvement 4: honest exit codes on BOTH the cron path and --verify. Non-zero when the
+                    # run could not make progress: login failed, or every AI provider was down (exam not
+                    # started). Previously the cron path only failed on login, hiding AI-unavailable runs.
+                    if ai_runtime_down or not login_ok or (verify and not ai_ok):
                         exit_code = 1
+                    print(
+                        f"[RESULT] accounts={len(results)} login_ok={ok_accts}/{len(results)} "
+                        f"ai_runtime_down={ai_runtime_down} exit_code={exit_code} | {dash_status}",
+                        flush=True,
+                    )
                 except Exception as e:
                     save_debug(page, "99_error")
                     dump_dom(page, "99_error")
                     send_alert(f"Geneo Runner Error: {e}")
                     raise
             else:
-                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside active IST window (Mon-Sat 11:00-14:00). Skipping.", flush=True)
+                print(f"[{now_ist().strftime('%H:%M:%S')}] Outside active IST window (Mon-Sun 10:00-14:15 IST). Skipping.", flush=True)
             ctx.close()
             if exit_code:
                 sys.exit(exit_code)
