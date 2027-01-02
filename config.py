@@ -248,7 +248,7 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1/chat/completions"
 # Generic OpenAI-compatible provider (Together, Fireworks, NVIDIA NIM, Hugging Face router, local vLLM, ...).
 # Configure CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if the endpoint needs auth).
 _custom_name_raw = re.sub(r"[^a-z0-9_-]+", "-", env_str("CUSTOM_AI_NAME", "custom").lower()).strip("-") or "custom"
-if _custom_name_raw in {"gemini", "openrouter", "cerebras", "groq", "bypassed"}:
+if _custom_name_raw in {"gemini", "openrouter", "cerebras", "groq", "bypassed", "apinex"}:
     _custom_name_raw = f"{_custom_name_raw}-custom"
 CUSTOM_AI_NAME = _custom_name_raw
 CUSTOM_AI_API_KEY = env_str("CUSTOM_AI_API_KEY")
@@ -320,6 +320,24 @@ if BYPASSED_API_KEY and _bypassed_base_url and BYPASSED_MODELS:
         "models": BYPASSED_MODELS,
     }
 
+# apinex.bond (OpenAI-compatible). Added as an extra vision provider so the chain gains another
+# fallback when the others are down or rate-limited. Model free/deepseek-v4.1-flash-1214.
+APINEX_API_KEY = env_str("APINEX_API_KEY")
+APINEX_BASE_URL = env_str("APINEX_BASE_URL", "https://api.apinex.bond/v1")
+APINEX_MODELS = _split_csv(
+    env_str("APINEX_MODELS", "")
+    or env_str("APINEX_MODEL", "")
+    or "free/deepseek-v4.1-flash-1214"
+)
+_apinex_base_url = _normalize_openai_url(APINEX_BASE_URL)
+if APINEX_API_KEY and _apinex_base_url and APINEX_MODELS:
+    VISION_PROVIDERS["apinex"] = {
+        "kind": "openai",
+        "api_key": APINEX_API_KEY,
+        "base_url": _apinex_base_url,
+        "models": APINEX_MODELS,
+    }
+
 # DeepSeek text solver (OpenAI-compatible chat completions): default model for text-only questions.
 # Questions with an image/figure or that DeepSeek flags {"need_vision": true} fall back to Gemini Vision.
 DEEPSEEK_API_KEY = env_str("DEEPSEEK_API_KEY")
@@ -328,8 +346,8 @@ DEEPSEEK_MODEL = env_str("DEEPSEEK_MODEL", "deepseek-chat")
 DEEPSEEK_TIMEOUT = env_int("DEEPSEEK_TIMEOUT", 90, minimum=10)
 DEEPSEEK_CHAT_URL = _normalize_openai_url(DEEPSEEK_BASE_URL) if DEEPSEEK_API_KEY else ""
 
-_DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom,bypassed"
-_DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom,bypassed"
+_DEFAULT_PROVIDER_ORDER = "gemini,openrouter,cerebras,groq,custom,bypassed,apinex"
+_DEFAULT_PROVIDER_ORDER_FAST = "groq,gemini,cerebras,openrouter,custom,bypassed,apinex"
 AI_PROVIDER_ORDER = _split_csv(env_str("AI_PROVIDER_ORDER", _DEFAULT_PROVIDER_ORDER).lower())
 AI_PROVIDER_ORDER_FAST = _split_csv(env_str("AI_PROVIDER_ORDER_FAST", _DEFAULT_PROVIDER_ORDER_FAST).lower())
 AI_CROSS_PROVIDER_RECHECK = env_bool("AI_CROSS_PROVIDER_RECHECK", True)
@@ -419,8 +437,8 @@ def validate_secrets() -> None:
     if not VISION_PROVIDERS:
         raise RuntimeError(
             "No AI provider configured. Add at least one provider: GEMINI_API_KEY (or GEMINI_KEYS), "
-            "OPENROUTER_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, BYPASSED_API_KEY, or CUSTOM_AI_BASE_URL + "
-            "CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if required). Set them in .env locally or "
+            "OPENROUTER_API_KEY, CEREBRAS_API_KEY, GROQ_API_KEY, BYPASSED_API_KEY, APINEX_API_KEY, or "
+            "CUSTOM_AI_BASE_URL + CUSTOM_AI_MODELS (+ CUSTOM_AI_API_KEY if required). Set them in .env locally or "
             "Settings -> Secrets and variables -> Actions."
         )
 
