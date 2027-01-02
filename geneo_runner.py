@@ -35,7 +35,8 @@ import prompts
 # from geneo_runner. They are pure functions / constants, so a direct import is safe.
 from ai_router import _build_daily_runs_url, solve_text_with_deepseek_verified
 from browser import _pick_aligned_badge_column, is_subject_list_url
-from config import parse_geneo_accounts, safe_account_slug
+from config import (GENEO_ACCOUNTS, MAX_ACCOUNTS, mask_user,
+                    parse_geneo_accounts, safe_account_slug)
 from prompts import AUDIT_PROMPT_3_TEMPLATE
 
 
