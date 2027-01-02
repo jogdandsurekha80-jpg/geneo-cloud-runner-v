@@ -23,6 +23,7 @@ import os
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 
 # PWTimeout is a runtime exception class used by the verbatim bodies of
 # dismiss_login_modals() and ensure_logged_in() (except clauses).
@@ -493,14 +494,11 @@ def open_assess_tab(page) -> bool:
             return True
 
         def on_assess_page() -> bool:
-            try:
-                url = page.url or ""
-            except Exception:
-                url = ""
-            if "student-homework-dash" in url:
-                return True
-            txt = _safe_body_text(page)
-            return bool(re.search(r"Your\s+Assessments|No\s+Active\s+Assessments|Active\s+Assessments", txt, re.I))
+            # Same rule as _looks_like_assess_page: identify the Assess page by its URL
+            # (student-homework-dash / fa-start-cover / fa-active-assessment) and never accept
+            # /home body text, so the tab click / direct load must actually leave /home before
+            # we start searching for Pending / In Progress cards.
+            return _looks_like_assess_page(page)
 
         ts = now_ist().strftime("%H:%M:%S")
         print(f"[{ts}] [ASSESS] Opening Assess tab (assessments are not on the Learn home tab)...", flush=True)
@@ -589,6 +587,15 @@ def _looks_like_assess_page(page) -> bool:
         url = ""
     if "student-homework-dash" in url or "fa-start-cover" in url or "fa-active-assessment" in url:
         return True
+    # The Learn /home tab (and the login routes) can mention "Assessments" in nav labels or
+    # links, so body text alone is not proof we are on the Assess page. Only fall back to it
+    # once we have genuinely left /home, /enter-uid, and /login_password.
+    try:
+        path = urlparse(url).path
+    except Exception:
+        path = ""
+    if path.strip("/").split("/")[0].lower() in ("home", "enter-uid", "login_password"):
+        return False
     txt = _safe_body_text(page)
     return bool(re.search(r"Your\s+Assessments|Active\s+Assessments|No\s+Active\s+Assessments", txt, re.I))
 

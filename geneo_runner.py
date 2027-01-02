@@ -368,6 +368,14 @@ def run_cycle(
             popup_text = page.locator("[role='dialog'], .MuiDialog-root, .MuiModal-root").first.inner_text(timeout=1000)
         except Exception:
             pass
+        # Locked/ended assessments usually surface a Material-UI toast/snackbar instead of a
+        # dialog, so capture it too — otherwise the reason never reaches the Actions log.
+        try:
+            toast = page.locator(".MuiSnackbar-root, .MuiAlert-root, [role='alert']").first.inner_text(timeout=1000)
+        except Exception:
+            toast = ""
+        if toast and toast not in popup_text:
+            popup_text = f"{popup_text} | {toast}" if popup_text else toast
         print(
             f"[{config.now_ist().strftime('%H:%M:%S')}] Card '{label}' click did not open the test "
             f"(url={page.url}, popup={popup_text[:120]!r}).",
