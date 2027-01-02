@@ -44,6 +44,8 @@ jobs:
 
           - `/status` — schedule state + last 5 runs
           - `/run` — run Geneo now (force + verify; also solves if an assessment is active)
+          - `/cancel` — cancel the active or queued Geneo run
+          - `/logs` — summary lines from the latest completed Geneo run
           - `/pause` — pause automatic scheduled runs
           - `/resume` — resume automatic scheduled runs
           - `/help` — show this message
@@ -81,12 +83,61 @@ jobs:
                 reply "Workflow is **$state**, so it cannot run. Comment \`/resume\` first."
                 exit 0
               fi
+              ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
               gh workflow run geneo.yml --ref main
-              sleep 4
-              run_info="$(gh run list --workflow=geneo.yml --event workflow_dispatch --limit 1 \
+              # Poll for a workflow_dispatch run created at/after $ts so we never report a stale run.
+              run_info=""
+              for _attempt in 1 2 3 4 5; do
+                sleep 3
+                run_info="$(gh run list --workflow=geneo.yml --event workflow_dispatch --limit 10 \
+                  --json databaseId,url,status,createdAt \
+                  --jq "[.[] | select(.createdAt >= \"$ts\")] | .[0] | select(. != null) | \"run #\(.databaseId): \(.url) (status=\(.status))\"" \
+                  2>/dev/null || true)"
+                if [ -n "$run_info" ]; then
+                  break
+                fi
+              done
+              reply "🚀 Started Geneo run: ${run_info:-not visible yet — check the Actions tab.}"
+              ;;
+            /cancel)
+              active="$(gh run list --workflow=geneo.yml --limit 30 \
                 --json databaseId,url,status \
-                --jq '.[0] | "run #\(.databaseId): \(.url) (status=\(.status))"' 2>/dev/null || true)"
-              reply "🚀 Started Geneo run: ${run_info:-check the Actions tab.}"
+                --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | .[0] | select(. != null) | "\(.databaseId)|\(.url)"' \
+                2>/dev/null || true)"
+              if [ -z "$active" ]; then
+                reply "No active or queued Geneo run to cancel."
+                exit 0
+              fi
+              run_id="${active%%|*}"
+              run_url="${active#*|}"
+              if gh run cancel "$run_id" >/dev/null 2>&1; then
+                reply "🛑 Cancelled Geneo run #${run_id}: ${run_url}"
+              else
+                reply "Geneo run #${run_id} could not be cancelled (it likely already finished): ${run_url}"
+              fi
+              ;;
+            /logs)
+              latest="$(gh run list --workflow=geneo.yml --status completed --limit 1 \
+                --json databaseId,url \
+                --jq '.[0] | "\(.databaseId)|\(.url)"' 2>/dev/null || true)"
+              if [ -z "$latest" ]; then
+                reply "_No completed Geneo run found yet._"
+                exit 0
+              fi
+              run_id="${latest%%|*}"
+              run_url="${latest#*|}"
+              if ! log_body="$(gh run view "$run_id" --log 2>/dev/null)"; then
+                reply "Logs are unavailable for run #${run_id}. [Open run](${run_url})"
+                exit 0
+              fi
+              summary="$(printf '%s\n' "$log_body" \
+                | grep -E '\[RESULT\]|\[ACCOUNTS\]|\[RECHECK SUMMARY\]|::warning::|\[VERIFY\]' \
+                | tail -n 35 || true)"
+              if [ -z "$summary" ]; then
+                reply "No summary lines found in run #${run_id}. [Open run](${run_url})"
+                exit 0
+              fi
+              reply "$(printf '**Geneo logs — latest completed run #%s**\n\n```text\n%s\n```\n\n[Open run](%s)' "$run_id" "$summary" "$run_url")"
               ;;
             /pause)
               gh workflow disable geneo.yml
